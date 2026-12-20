@@ -249,11 +249,12 @@ func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules
 	return links, ratio, true
 }
 
-// contactMetrics 候选位置局部贴合与对齐特征（§21.4 - §21.6）。
+// contactMetrics 候选位置局部贴合与对齐特征（§21.4 - §21.6 & §21A）。
 type contactMetrics struct {
-	wallScore     float64 // [0,1] 贴箱壁或已有货物侧面的比例
-	sameTypeScore float64 // [0,1] 与同类同朝向货物侧面贴合比例
-	rowScore      float64 // [0,1] 与邻近货物形成整齐排/顶面平齐的比例
+	wallScore          float64 // [0,1] 贴箱壁或已有货物侧面的比例
+	sameTypeScore      float64 // [0,1] 与同类同朝向货物侧面贴合比例
+	sameModelSideScore float64 // [0,1] 与同型号（含水平不同朝向）货物侧面贴合比例
+	rowScore           float64 // [0,1] 与邻近货物形成整齐排/顶面平齐的比例
 }
 
 // ComputeContactMetrics 基于 Uniform Grid 快速计算候选位置与有效箱壁及邻近货物的贴合度。
@@ -264,6 +265,7 @@ func (idx *boxIndex) ComputeContactMetrics(x, y, z, l, w, h int, code string, or
 	}
 	var wallArea int64
 	var sameArea int64
+	var sameModelArea int64
 	alignHits := 0
 
 	// 有效箱壁贴合
@@ -315,8 +317,11 @@ func (idx *boxIndex) ComputeContactMetrics(x, y, z, l, w, h int, code string, or
 					}
 					if faceArea > 0 {
 						wallArea += faceArea
-						if nb.item.Code == code && nb.orient == orient {
-							sameArea += faceArea
+						if nb.item.Code == code {
+							sameModelArea += faceArea
+							if nb.orient == orient {
+								sameArea += faceArea
+							}
 						}
 						if nb.z == z && nbz2 == z2 {
 							alignHits++
@@ -341,14 +346,19 @@ func (idx *boxIndex) ComputeContactMetrics(x, y, z, l, w, h int, code string, or
 	if ss > 1.0 {
 		ss = 1.0
 	}
+	sms := float64(sameModelArea) / totalSideArea
+	if sms > 1.0 {
+		sms = 1.0
+	}
 	rs := float64(alignHits) / 4.0
 	if rs > 1.0 {
 		rs = 1.0
 	}
 	return contactMetrics{
-		wallScore:     ws,
-		sameTypeScore: ss,
-		rowScore:      rs,
+		wallScore:          ws,
+		sameTypeScore:      ss,
+		sameModelSideScore: sms,
+		rowScore:           rs,
 	}
 }
 

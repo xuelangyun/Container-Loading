@@ -1,0 +1,18 @@
+{
+  "caseId": "REAL-001",
+  "container": "40HQ",
+  "mode": "SINGLE",
+  "orientationConstraint": "UPRIGHT_AND_90_DEG_YAW_ONLY",
+  "maxVerticalLayers": 3,
+  "requiredFootprintM2": 90.685,
+  "availableFootprintM2": 84.897792,
+  "canFitAllInSingleContainer": false,
+  "doorHeightCheck": {
+    "itemDisplayNo": "6",
+    "itemHeightMm": 885,
+    "threeLayerHeightMm": 2655,
+    "containerHeightMm": 2698,
+    "doorHeightMm": 2585,
+    "expectedErrorCode": "E09"
+  }
+}

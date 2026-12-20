@@ -1,0 +1,10 @@
+{
+  "name": "40HQ",
+  "lengthMm": 12032,
+  "widthMm": 2352,
+  "heightMm": 2698,
+  "doorWidthMm": 2340,
+  "doorHeightMm": 2585,
+  "maxWeightKg": 26000,
+  "loadingMode": "DOOR"
+}

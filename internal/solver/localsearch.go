@@ -173,6 +173,45 @@ func recomputeMultiBoxCandidate(c model.ContainerType, r model.RuleConfig, plans
 		avgCog = sumCogOff / float64(len(plans))
 	}
 
+	// 计算多箱累计同型号垂直支撑接触面积占比（docs/08 §10）
+	var totalSupContact, sameModelSupContact int64
+	tol := r.ToleranceMm
+	if tol < 0 {
+		tol = 0
+	}
+	for _, pl := range plans {
+		ps := pl.Placements
+		for i := range ps {
+			a := &ps[i]
+			if a.Z <= tol {
+				continue
+			}
+			for j := range ps {
+				if i == j {
+					continue
+				}
+				b := &ps[j]
+				topB := b.Z + b.H
+				if topB < a.Z-tol || topB > a.Z+tol {
+					continue
+				}
+				ox := minInt(a.X+a.L, b.X+b.L) - maxInt(a.X, b.X)
+				oy := minInt(a.Y+a.W, b.Y+b.W) - maxInt(a.Y, b.Y)
+				if ox > 0 && oy > 0 {
+					area := int64(ox) * int64(oy)
+					totalSupContact += area
+					if a.ItemCode == b.ItemCode {
+						sameModelSupContact += area
+					}
+				}
+			}
+		}
+	}
+	sameModelRate := 0.0
+	if totalSupContact > 0 {
+		sameModelRate = float64(sameModelSupContact) / float64(totalSupContact)
+	}
+
 	return multiBoxCandidate{
 		plans:      plans,
 		unplaced:   unplaced,
@@ -181,16 +220,17 @@ func recomputeMultiBoxCandidate(c model.ContainerType, r model.RuleConfig, plans
 		totalWtG:   sumWtG,
 		totalValM:  sumValM,
 		metrics: fitnessMetrics{
-			valid:          true,
-			placedMust:     sumMust,
-			totalVolMm3:    sumVol,
-			totalValMinor:  sumValM,
-			placedCount:    sumPlaced,
-			containerCount: len(plans),
-			mustBoxSum:     mustBoxSum,
-			cogOffset:      avgCog,
-			topWastedVol:   sumTopWaste,
-			stepCount:      sumSteps,
+			valid:              true,
+			placedMust:         sumMust,
+			totalVolMm3:        sumVol,
+			totalValMinor:      sumValM,
+			placedCount:        sumPlaced,
+			containerCount:     len(plans),
+			mustBoxSum:         mustBoxSum,
+			cogOffset:          avgCog,
+			topWastedVol:       sumTopWaste,
+			sameModelStackRate: sameModelRate,
+			stepCount:          sumSteps,
 		},
 	}
 }

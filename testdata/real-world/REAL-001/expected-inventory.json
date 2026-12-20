@@ -1,0 +1,37 @@
+{
+  "caseId": "REAL-001",
+  "description": "40HQ 动力设备三层实装参考图数量与差异核对基准（以 modelCode/itemCode 为准，区分同尺寸不同型号）",
+  "diagramTotals": {
+    "items": {
+      "2": 60,
+      "5": 10,
+      "7": 12,
+      "1": 45,
+      "6": 13,
+      "8": 24,
+      "9": 6
+    },
+    "totalPlaced": 170
+  },
+  "orderTotals": {
+    "items": {
+      "2": 60,
+      "5": 10,
+      "7": 12,
+      "1": 44,
+      "6": 26,
+      "8": 24,
+      "9": 6
+    },
+    "totalOrder": 182
+  },
+  "expectedDiffs": {
+    "1": { "diff": 1, "status": "OVER_PACKED" },
+    "2": { "diff": 0, "status": "MATCH" },
+    "5": { "diff": 0, "status": "MATCH" },
+    "6": { "diff": -13, "status": "UNDER_PACKED" },
+    "7": { "diff": 0, "status": "MATCH" },
+    "8": { "diff": 0, "status": "MATCH" },
+    "9": { "diff": 0, "status": "MATCH" }
+  }
+}

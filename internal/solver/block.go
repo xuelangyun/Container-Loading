@@ -191,11 +191,21 @@ func tryPlaceBlock(
 		trials = append(trials, dim3{nx, ny, nz})
 	}
 
-	// 1. 优先尝试完整一排(1, ny, 1) 与满层(1, ny, nz)，避免过深阻挡其他货物
+	// 1. 按 §21A.4 / v2.5 优先生成同型号垂直货柱(1, 1, nz) 与满层垂直整排(1, ny, nz)，再扩展为规则块/单排
 	if nyMax > 1 && nzMax > 1 {
-		ny := minInt(nyMax, sameCount)
-		nz := minInt(nzMax, sameCount/ny)
-		addTrial(1, ny, nz)
+		nz := minInt(nzMax, sameCount)
+		ny := minInt(nyMax, sameCount/nz)
+		if ny >= 1 && nz >= 1 {
+			addTrial(1, ny, nz)
+		}
+		nyAlt := minInt(nyMax, sameCount)
+		nzAlt := minInt(nzMax, sameCount/nyAlt)
+		if nyAlt >= 1 && nzAlt >= 1 {
+			addTrial(1, nyAlt, nzAlt)
+		}
+	}
+	if nzMax > 1 {
+		addTrial(1, 1, minInt(nzMax, sameCount))
 	}
 	if nyMax > 1 {
 		addTrial(1, minInt(nyMax, sameCount), 1)
@@ -205,9 +215,6 @@ func tryPlaceBlock(
 		nx := minInt(nxMax, sameCount/ny)
 		addTrial(nx, ny, 1)
 	}
-	if nzMax > 1 {
-		addTrial(1, 1, minInt(nzMax, sameCount))
-	}
 
 	for _, t := range trials {
 		if extra, ok := tryCommitBlockTransactional(st, rest, cand, startX, startY, startZ, t.nx, t.ny, t.nz); ok {
@@ -215,7 +222,26 @@ func tryPlaceBlock(
 		}
 	}
 
-	// 回退：沿 +Y 逐件尝试紧凑成排（不回滚已成功的单件）
+	// 回退 1：优先沿 +Z 逐件堆叠同型号垂直货柱（§21A.4）
+	if nzMax > 1 {
+		placedVert := 0
+		curZ := startZ + cand.H
+		for i := 0; i < sameCount-1 && placedVert < nzMax-1; i++ {
+			it := rest[i]
+			if st.canPlaceAt(it, cand, startX, startY, curZ) {
+				st.commitPlace(it, cand, startX, startY, curZ)
+				placedVert++
+				curZ += cand.H
+			} else {
+				break
+			}
+		}
+		if placedVert > 0 {
+			return placedVert
+		}
+	}
+
+	// 回退 2：沿 +Y 逐件尝试紧凑成排（不回滚已成功的单件）
 	placedExtra := 0
 	curY := startY + cand.W
 	for i := 0; i < sameCount-1; i++ {

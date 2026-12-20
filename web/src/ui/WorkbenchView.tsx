@@ -78,6 +78,7 @@ import {
   type VideoRecorderHandle,
 } from '../utils/recordVideo';
 import { applyOrient, validatePlanTS } from '../validator/validator';
+import { PlanarDrawingView } from './PlanarDrawingView';
 
 /** 计算一键落地/贴合下方最高支撑面的目标 Z 坐标 (mm) */
 function computeDropZ(target: Placement, all: Placement[]): number {
@@ -249,6 +250,7 @@ export function WorkbenchView() {
   // 面板 Tab 与搜索
   const [leftTab, setLeftTab] = useState<LeftTab>('cargo');
   const [rightTab, setRightTab] = useState<RightTab>('stats');
+  const [viewportMode, setViewportMode] = useState<'3D' | '2D'>('3D');
   const [cargoSearch, setCargoSearch] = useState('');
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -1845,6 +1847,55 @@ export function WorkbenchView() {
             </button>
           )}
 
+          {/* §6.2.1 主视口 3D / 2D 平面图切换条 */}
+          {currentPlan && (
+            <div className="absolute top-3 left-14 z-30 ind-panel border rounded-md shadow-sm p-0.5 flex items-center gap-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setViewportMode('3D')}
+                className={`h-7 px-2.5 rounded cursor-pointer transition ${
+                  viewportMode === '3D'
+                    ? 'bg-[#1677ff] text-white font-medium'
+                    : 'ind-text-secondary hover:bg-slate-500/10'
+                }`}
+              >
+                三维视图
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewportMode('2D')}
+                className={`h-7 px-2.5 rounded cursor-pointer transition ${
+                  viewportMode === '2D'
+                    ? 'bg-[#1677ff] text-white font-medium'
+                    : 'ind-text-secondary hover:bg-slate-500/10'
+                }`}
+              >
+                二维平面图
+              </button>
+            </div>
+          )}
+
+          {/* M9 二维平面装箱图覆盖层（共享同一份正式 Placement 坐标，不销毁 WebGL 上下文） */}
+          {viewportMode === '2D' && currentPlan && (
+            <div className="absolute inset-0 z-20 pt-12 bg-[var(--color-page-bg)]">
+              <PlanarDrawingView
+                plan={currentPlan}
+                placements={activePlacements}
+                orderItems={orderDetail?.items ?? []}
+                orderName={currentOrder?.name}
+                selectedIds={selectedIds}
+                highlightedItemCode={highlightedItemCode}
+                onSelectPlacement={(p) => {
+                  setSelectedPlacement(p);
+                  setSelectedIds([p.id]);
+                  sceneRef.current?.setSelectedIds([p.id]);
+                  setRightTab('detail');
+                }}
+                onHighlightCode={(code) => setHighlightedItemCode(code)}
+              />
+            </div>
+          )}
+
           {/* §6.6 顶部悬浮视角预设栏 */}
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 ind-panel border rounded-md shadow-sm px-1.5 py-1 flex items-center gap-1 text-xs">
             {(
@@ -2752,6 +2803,24 @@ export function WorkbenchView() {
                 </div>
               </div>
             </div>
+
+            {precheckModal.requiredFootprintM2 != null && precheckModal.availableFootprintM2 != null && (
+              <div className="px-3 py-2 rounded border ind-border ind-subtle text-xs tabular-nums flex flex-wrap items-center justify-between gap-2">
+                <span className="ind-text-secondary">
+                  底面积可行性（理论最多 {precheckModal.maxVerticalLayers ?? 0} 层）：
+                </span>
+                <span
+                  className={
+                    precheckModal.requiredFootprintM2 > precheckModal.availableFootprintM2
+                      ? 'font-semibold text-[#ad6800] dark:text-[#faad14]'
+                      : 'font-semibold text-[#16803d] dark:text-[#52c41a]'
+                  }
+                >
+                  最小需 {precheckModal.requiredFootprintM2.toFixed(2)} m² / 单箱上限{' '}
+                  {precheckModal.availableFootprintM2.toFixed(2)} m²
+                </span>
+              </div>
+            )}
 
             <div className="max-h-56 overflow-y-auto space-y-1.5 text-xs">
               {precheckModal.issues.map((iss, idx) => (

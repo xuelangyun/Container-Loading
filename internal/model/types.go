@@ -581,12 +581,15 @@ type PrecheckIssue struct {
 }
 
 type PrecheckResult struct {
-	Pass             bool            `json:"pass"`
-	TotalQuantity    int             `json:"totalQuantity"`
-	TotalVolumeM3    float64         `json:"totalVolumeM3"`
-	ContainerVolM3   float64         `json:"containerVolumeM3"`
-	EstMinContainers int             `json:"estimatedMinContainers"`
-	KnownWeightKg    float64         `json:"knownWeightKg"`
-	HasUnknownWeight bool            `json:"hasUnknownWeight"`
-	Issues           []PrecheckIssue `json:"issues"`
+	Pass                 bool            `json:"pass"`
+	TotalQuantity        int             `json:"totalQuantity"`
+	TotalVolumeM3        float64         `json:"totalVolumeM3"`
+	ContainerVolM3       float64         `json:"containerVolumeM3"`
+	EstMinContainers     int             `json:"estimatedMinContainers"`
+	KnownWeightKg        float64         `json:"knownWeightKg"`
+	HasUnknownWeight     bool            `json:"hasUnknownWeight"`
+	MaxVerticalLayers    int             `json:"maxVerticalLayers,omitempty"`
+	RequiredFootprintM2  float64         `json:"requiredFootprintM2,omitempty"`
+	AvailableFootprintM2 float64         `json:"availableFootprintM2,omitempty"`
+	Issues               []PrecheckIssue `json:"issues"`
 }

@@ -1,17 +1,18 @@
 package solver
 
-// fitnessMetrics 完整方案的字典序评价指标（§8.11）。
+// fitnessMetrics 完整方案的字典序评价指标（§8.11 & §21A）。
 type fitnessMetrics struct {
-	valid          bool
-	placedMust     int
-	totalVolMm3    int64
-	totalValMinor  int64
-	placedCount    int
-	containerCount int
-	mustBoxSum     int // MUST 货物所在箱号之和（越小表示越靠前）
-	cogOffset      float64
-	topWastedVol   int64
-	stepCount      int
+	valid              bool
+	placedMust         int
+	totalVolMm3        int64
+	totalValMinor      int64
+	placedCount        int
+	containerCount     int
+	mustBoxSum         int // MUST 货物所在箱号之和（越小表示越靠前）
+	cogOffset          float64
+	topWastedVol       int64
+	sameModelStackRate float64 // 同型号垂直支撑接触面积占比（[0,1]，越大越优）
+	stepCount          int
 }
 
 // isBetterSolution 按照 §8.11 严格字典序比较方案 a 是否优于方案 b。
@@ -58,6 +59,10 @@ func isBetterSolution(a, b fitnessMetrics, objective string, multiBox bool) bool
 	if !multiBox && objective != "VALUE" && a.topWastedVol != b.topWastedVol {
 		return a.topWastedVol < b.topWastedVol
 	}
-	// 8. 装载步骤数越少越优
+	// 8. 同等主目标条件下，同型号垂直堆叠率越高越优（docs/04 §21A.7 & docs/08 §4.2）
+	if absFloat(a.sameModelStackRate-b.sameModelStackRate) > 1e-4 {
+		return a.sameModelStackRate > b.sameModelStackRate
+	}
+	// 9. 装载步骤数越少越优
 	return a.stepCount < b.stepCount
 }

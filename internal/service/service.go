@@ -8,6 +8,7 @@ import (
 
 	"container-packing/internal/model"
 	"container-packing/internal/repository"
+	"container-packing/internal/solver"
 	"container-packing/internal/validator"
 )
 
@@ -112,6 +113,11 @@ func (s *PackingService) PrecheckOrder(orderID int64) (*model.PrecheckResult, er
 
 	res.TotalVolumeM3 = float64(totalVolMm3) / 1e9
 	res.KnownWeightKg = model.GramsToKg(knownWeightG)
+	maxLayers, reqFpM2, availFpM2 := solver.ComputeFootprintLowerBound(*container, order.Items)
+	res.MaxVerticalLayers = maxLayers
+	res.RequiredFootprintM2 = math.Round(reqFpM2*1000) / 1000
+	res.AvailableFootprintM2 = math.Round(availFpM2*1000) / 1000
+
 	estByVol := 1
 	if res.ContainerVolM3 > 0 {
 		estByVol = int(math.Ceil(res.TotalVolumeM3 / res.ContainerVolM3))
@@ -120,12 +126,30 @@ func (s *PackingService) PrecheckOrder(orderID int64) (*model.PrecheckResult, er
 	if maxWG > 0 && knownWeightG > 0 {
 		estByWt = int(math.Ceil(float64(knownWeightG) / float64(maxWG)))
 	}
+	estByArea := 1
+	if availFpM2 > 0 && reqFpM2 > 0 {
+		estByArea = int(math.Ceil(reqFpM2 / availFpM2))
+	}
 	res.EstMinContainers = estByVol
 	if estByWt > res.EstMinContainers {
 		res.EstMinContainers = estByWt
 	}
+	if estByArea > res.EstMinContainers {
+		res.EstMinContainers = estByArea
+	}
 	if res.EstMinContainers < 1 {
 		res.EstMinContainers = 1
+	}
+
+	if order.Mode == "SINGLE" && availFpM2 > 0 && reqFpM2 > availFpM2+1e-6 {
+		res.Issues = append(res.Issues, model.PrecheckIssue{
+			Code:  "W_FOOTPRINT_EXCEEDED",
+			Level: "WARNING",
+			Message: fmt.Sprintf(
+				"按允许朝向计算的最小所需总底面积 %.2fm² 超过单箱理论最大 %d 层覆盖面积 %.2fm²（差值 %.2fm²），单箱无法全部装入，将按部分装载求解或请切换多箱模式",
+				reqFpM2, maxLayers, availFpM2, reqFpM2-availFpM2,
+			),
+		})
 	}
 
 	if order.Mode == "SINGLE" && maxWG > 0 && knownWeightG > maxWG {

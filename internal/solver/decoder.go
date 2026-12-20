@@ -186,6 +186,11 @@ func (st *decodeState) commitPlace(it expandedItem, cand orientCandidate, x, y, 
 
 // collectHybridCandidates 合并 EP 极值点与 EMS 最大剩余空间角点并去重（§18）。
 func (st *decodeState) collectHybridCandidates(cand orientCandidate, budget int) []Point3i {
+	return st.collectHybridCandidatesForCode("", cand, budget)
+}
+
+// collectHybridCandidatesForCode 在合并 EP 与 EMS 候选点之前，优先注入同型号已装货物正上方的位置（§21A.4）。
+func (st *decodeState) collectHybridCandidatesForCode(itemCode string, cand orientCandidate, budget int) []Point3i {
 	if budget <= 0 {
 		budget = 128
 	}
@@ -205,6 +210,32 @@ func (st *decodeState) collectHybridCandidates(cand orientCandidate, budget int)
 		seen[p] = struct{}{}
 		out = append(out, p)
 		return len(out) >= budget
+	}
+
+	// 0. 同型号正上方候选位置（§21A.4：优先生成同型号垂直堆叠位置，按深处优先）
+	if itemCode != "" && len(st.idx.boxes) > 0 {
+		sameTopLimit := budget / 4
+		if sameTopLimit < 16 {
+			sameTopLimit = 16
+		}
+		sameTopAdded := 0
+		for i := range st.idx.boxes {
+			b := &st.idx.boxes[i]
+			if b.item.Code != itemCode || b.item.LevelTag == model.LevelTop {
+				continue
+			}
+			topZ := b.z + b.h
+			if topZ+cand.H > st.bounds.maxZ {
+				continue
+			}
+			if addPt(Point3i{X: b.x, Y: b.y, Z: topZ}) {
+				return out
+			}
+			sameTopAdded++
+			if sameTopAdded >= sameTopLimit {
+				break
+			}
+		}
 	}
 
 	// 1. EMS 空间角点（深处原点优先 + 右靠壁对齐点，能直接过滤尺寸不足的空腔）
@@ -306,12 +337,16 @@ func (st *decodeState) scoreCandidate(it expandedItem, cand orientCandidate, p P
 		}
 	}
 
-	// 综合评分（§21.2 权重 + 深处推进主权）
+	// 8. 实际装箱经验评分（§21A / v2.5：同型号垂直堆叠、下重上轻、下大上小、上下对齐、同型号水平相邻、规整度）
+	expScore := st.computeStackingExperienceScore(it, cand, p, cm, st.pendingLinks)
+
+	// 综合评分（§21.2 权重 + §21A 实际装箱经验软约束引导 + 深处推进主权）
 	return depthScore*1.20 +
 		0.20*supportScore +
 		0.10*cm.wallScore +
 		0.10*cm.sameTypeScore +
-		0.15*cm.rowScore -
+		0.15*cm.rowScore +
+		0.35*expScore -
 		0.12*heightPenalty -
 		0.15*deepGapPenalty -
 		0.18*topLossPenalty -
@@ -433,7 +468,7 @@ func decodeSingleContainer(
 
 		for oi := 0; oi < len(it.Orientations); oi++ {
 			cand := it.Orientations[(prefIdx+oi)%len(it.Orientations)]
-			pts := st.collectHybridCandidates(cand, candBudget)
+			pts := st.collectHybridCandidatesForCode(it.Code, cand, candBudget)
 			for _, p := range pts {
 				if !st.canPlaceAt(it, cand, p.X, p.Y, p.Z) {
 					recordReject(it.Code, st.lastReject)

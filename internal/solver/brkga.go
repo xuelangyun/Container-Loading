@@ -183,32 +183,60 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		})
 	}
 
-	// 评估 S01-S08 启发式策略
-	heuristicRank := make([]individual, 0, len(strategies))
-	for _, ord := range strategies {
-		if exceeded, reason := budgetExceeded(); exceeded {
-			stopReason = reason
-			break
+	// 2A. 混合整宽组合 + 混合货块候选（docs/08 §6.6–6.10 HYBRID 策略，与 S01-S08 并列择优）
+	heuristicRank := make([]individual, 0, len(strategies)+3)
+	if params.BlockBuild {
+		hybridProfiles := []PatternProfile{ProfileWidthBalanced, ProfileSingleModel, ProfileDepthFlush}
+		for _, prof := range hybridProfiles {
+			if exceeded, reason := budgetExceeded(); exceeded {
+				stopReason = reason
+				break
+			}
+			cand, ok := decodeHybridMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, prof, params.MaxContainers, params.MaxItemsPerStep)
+			if !ok {
+				stopReason = "CANCELED"
+				break
+			}
+			evalCount++
+			if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
+				cCopy := cand
+				bestCand = &cCopy
+				emitProgress(0, true)
+			}
+			if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
+				stopReason = "COMPLETED"
+				break
+			}
 		}
-		cand, ok := decodeMultiBox(ctx, req.Container, req.Rules, ord, nil, params.MaxContainers, params.BlockBuild, params.MaxItemsPerStep)
-		if !ok {
-			stopReason = "CANCELED"
-			break
-		}
-		evalCount++
-		heuristicRank = append(heuristicRank, individual{
-			keys:      encodeOrderToKeys(expanded, ord),
-			cand:      cand,
-			evaluated: true,
-		})
-		if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
-			cCopy := cand
-			bestCand = &cCopy
-			emitProgress(0, true)
-		}
-		if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
-			stopReason = "COMPLETED"
-			break
+	}
+
+	// 2B. 评估 S01-S08 启发式策略（若 2A 尚未单箱全部装完，继续探索）
+	if bestCand == nil || !(len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1) {
+		for _, ord := range strategies {
+			if exceeded, reason := budgetExceeded(); exceeded {
+				stopReason = reason
+				break
+			}
+			cand, ok := decodeMultiBox(ctx, req.Container, req.Rules, ord, nil, params.MaxContainers, params.BlockBuild, params.MaxItemsPerStep)
+			if !ok {
+				stopReason = "CANCELED"
+				break
+			}
+			evalCount++
+			heuristicRank = append(heuristicRank, individual{
+				keys:      encodeOrderToKeys(expanded, ord),
+				cand:      cand,
+				evaluated: true,
+			})
+			if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
+				cCopy := cand
+				bestCand = &cCopy
+				emitProgress(0, true)
+			}
+			if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
+				stopReason = "COMPLETED"
+				break
+			}
 		}
 	}
 

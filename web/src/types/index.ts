@@ -324,6 +324,9 @@ export interface PrecheckResult {
   estimatedMinContainers: number;
   knownWeightKg: number;
   hasUnknownWeight: boolean;
+  maxVerticalLayers?: number;
+  requiredFootprintM2?: number;
+  availableFootprintM2?: number;
   issues: PrecheckIssue[];
 }
 

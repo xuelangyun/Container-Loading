@@ -2,11 +2,16 @@ package solver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"container-packing/internal/model"
+	"container-packing/internal/validator"
 )
 
 func f64ptr(v float64) *float64 { return &v }
@@ -392,5 +397,206 @@ func TestSolverStopReasonsAndGuards(t *testing.T) {
 		Params: model.SolveParams{Mode: "SINGLE", Objective: "VALUE", MaxContainers: 1, BudgetMode: "EVALUATIONS", MaxEvaluations: 5},
 	}); err == nil {
 		t.Fatalf("expected error for VALUE mode with missing item value")
+	}
+}
+
+func TestStackingExperiencePreferences(t *testing.T) {
+	c := model.ContainerType{
+		Name: "TEST-STACK", LengthMm: 4000, WidthMm: 2000, HeightMm: 2000,
+		DoorWidthMm: 2000, DoorHeightMm: 2000, MaxWeightKg: 10000, LoadingMode: "DOOR",
+	}
+	rules := model.DefaultRuleConfig()
+	st := newDecodeState(c, rules, 16, 400)
+
+	// 在地面并排放置两件尺寸完全相同但型号编码不同的货物（REAL-TEST-002：同尺寸不同型号不误判为同型号）
+	cand920 := orientCandidate{Orient: model.OrientXYZ, L: 920, W: 660, H: 820}
+	itemM1 := expandedItem{Code: "445-ODG9Xi", ItemNo: 1, OrigL: 920, OrigW: 660, OrigH: 820, WeightG: i64ptr(50000), LevelTag: model.LevelAny, Priority: model.PriorityNormal}
+	itemM2 := expandedItem{Code: "445-ODG11Xi-M", ItemNo: 1, OrigL: 920, OrigW: 660, OrigH: 820, WeightG: i64ptr(50000), LevelTag: model.LevelAny, Priority: model.PriorityNormal}
+
+	if !st.canPlaceAt(itemM1, cand920, 0, 0, 0) {
+		t.Fatalf("failed to place M1 on floor")
+	}
+	st.commitPlace(itemM1, cand920, 0, 0, 0)
+	if !st.canPlaceAt(itemM2, cand920, 0, 660, 0) {
+		t.Fatalf("failed to place M2 on floor")
+	}
+	st.commitPlace(itemM2, cand920, 0, 660, 0)
+
+	// REAL-TEST-001: 第 2 件 M1 放在 M1 正上方得分应显著高于放在同尺寸异型号 M2 正上方
+	itemM1Second := itemM1
+	itemM1Second.ItemNo = 2
+	if !st.canPlaceAt(itemM1Second, cand920, 0, 0, 820) {
+		t.Fatalf("cannot stack M1 on M1")
+	}
+	scoreSameModel := st.scoreCandidate(itemM1Second, cand920, Point3i{X: 0, Y: 0, Z: 820}, st.pendingSupR)
+
+	if !st.canPlaceAt(itemM1Second, cand920, 0, 660, 820) {
+		t.Fatalf("cannot stack M1 on M2")
+	}
+	scoreDiffModel := st.scoreCandidate(itemM1Second, cand920, Point3i{X: 0, Y: 660, Z: 820}, st.pendingSupR)
+
+	if scoreSameModel <= scoreDiffModel+0.05 {
+		t.Fatalf("expected same-model vertical stacking score (%.4f) > diff-model same-size score (%.4f)", scoreSameModel, scoreDiffModel)
+	}
+
+	// REAL-TEST-003 & REAL-TEST-004: 混放时，下重上轻 + 下大上小 得分高于 轻压重 / 小托大
+	stMix := newDecodeState(c, rules, 16, 400)
+	heavyLarge := expandedItem{Code: "HEAVY-LARGE", ItemNo: 1, OrigL: 1000, OrigW: 1000, OrigH: 500, WeightG: i64ptr(80000), LevelTag: model.LevelAny, Priority: model.PriorityNormal}
+	lightSmall := expandedItem{Code: "LIGHT-SMALL", ItemNo: 1, OrigL: 800, OrigW: 800, OrigH: 500, WeightG: i64ptr(20000), LevelTag: model.LevelAny, Priority: model.PriorityNormal}
+	cHL := orientCandidate{Orient: model.OrientXYZ, L: 1000, W: 1000, H: 500}
+	cLS := orientCandidate{Orient: model.OrientXYZ, L: 800, W: 800, H: 500}
+
+	stMix.canPlaceAt(heavyLarge, cHL, 0, 0, 0)
+	stMix.commitPlace(heavyLarge, cHL, 0, 0, 0)
+	stMix.canPlaceAt(lightSmall, cLS, 0, 1000, 0)
+	stMix.commitPlace(lightSmall, cLS, 0, 1000, 0)
+
+	midBox := expandedItem{Code: "MID", ItemNo: 1, OrigL: 800, OrigW: 800, OrigH: 400, WeightG: i64ptr(40000), LevelTag: model.LevelAny, Priority: model.PriorityNormal}
+	cMid := orientCandidate{Orient: model.OrientXYZ, L: 800, W: 800, H: 400}
+
+	stMix.canPlaceAt(midBox, cMid, 0, 0, 500)
+	scOnHeavyLarge := stMix.computeStackingExperienceScore(midBox, cMid, Point3i{X: 0, Y: 0, Z: 500}, contactMetrics{}, stMix.pendingLinks)
+
+	stMix.canPlaceAt(midBox, cMid, 0, 1000, 500)
+	scOnLightSmall := stMix.computeStackingExperienceScore(midBox, cMid, Point3i{X: 0, Y: 1000, Z: 500}, contactMetrics{}, stMix.pendingLinks)
+
+	if scOnHeavyLarge <= scOnLightSmall {
+		t.Fatalf("expected placing on heavy/large (%.4f) > placing on light/small (%.4f)", scOnHeavyLarge, scOnLightSmall)
+	}
+}
+
+func TestReal001FootprintPrecheckDoorHeightAndSolve(t *testing.T) {
+	baseDir := filepath.Join("..", "..", "testdata", "real-world", "REAL-001")
+	cRaw, err := os.ReadFile(filepath.Join(baseDir, "container.json"))
+	if err != nil {
+		t.Fatalf("read REAL-001 container.json: %v", err)
+	}
+	oRaw, err := os.ReadFile(filepath.Join(baseDir, "order.json"))
+	if err != nil {
+		t.Fatalf("read REAL-001 order.json: %v", err)
+	}
+
+	var c model.ContainerType
+	if err := json.Unmarshal(cRaw, &c); err != nil {
+		t.Fatalf("unmarshal container: %v", err)
+	}
+	var ord struct {
+		Items []model.OrderItem `json:"items"`
+	}
+	if err := json.Unmarshal(oRaw, &ord); err != nil {
+		t.Fatalf("unmarshal order: %v", err)
+	}
+
+	// REAL-TEST-016: 182件正立单箱 40HQ 底面积下界预检
+	maxLayers, reqM2, availM2 := ComputeFootprintLowerBound(c, ord.Items)
+	if maxLayers != 3 {
+		t.Fatalf("expected maxVerticalLayers=3 for 40HQ (2698/680), got %d", maxLayers)
+	}
+	if math.Abs(reqM2-90.685) > 0.01 {
+		t.Fatalf("expected requiredFootprintM2≈90.685, got %.6f", reqM2)
+	}
+	if math.Abs(availM2-84.897792) > 0.01 {
+		t.Fatalf("expected availableFootprintM2≈84.897792, got %.6f", availM2)
+	}
+	if reqM2 <= availM2 {
+		t.Fatalf("expected requiredFootprintM2 (%.3f) > availableFootprintM2 (%.3f)", reqM2, availM2)
+	}
+
+	// REAL-TEST-015: 6号货物 885mm × 3层 = 2655mm > 40HQ 门高 2585mm，直线装载必须报 E09
+	threeLayer6 := []model.Placement{
+		{ID: "445-SDG15X-1-01", ItemCode: "445-SDG15X-1", ItemNo: 1, X: 0, Y: 100, Z: 0, L: 1260, W: 710, H: 885, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 1, Step: 1},
+		{ID: "445-SDG15X-1-02", ItemCode: "445-SDG15X-1", ItemNo: 2, X: 0, Y: 100, Z: 885, L: 1260, W: 710, H: 885, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 2, Step: 2},
+		{ID: "445-SDG15X-1-03", ItemCode: "445-SDG15X-1", ItemNo: 3, X: 0, Y: 100, Z: 1770, L: 1260, W: 710, H: 885, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 3, Step: 3},
+	}
+	repE09 := validator.ValidatePlan(c, model.DefaultRuleConfig(), threeLayer6, nil)
+	if repE09.Valid {
+		t.Fatalf("expected 3-layer 885mm stack (2655mm > door 2585mm) to fail E09")
+	}
+	foundE09 := false
+	for _, iss := range repE09.Issues {
+		if iss.Code == "E09" {
+			foundE09 = true
+		}
+	}
+	if !foundE09 {
+		t.Fatalf("expected E09 issue, got %+v", repE09.Issues)
+	}
+
+	// 单箱 40HQ 求解 REAL-001：必须输出 100% 物理合法的部分方案（满足门高 <= 2585mm）
+	res, err := Solve(context.Background(), SolveRequest{
+		Container: c,
+		Rules:     model.DefaultRuleConfig(),
+		Items:     ord.Items,
+		Params: model.SolveParams{
+			Mode: "SINGLE", Objective: "VOLUME", MaxContainers: 1,
+			BudgetMode: "EVALUATIONS", MaxEvaluations: 12, Seed: "20261220",
+			BlockBuild: true, MaxItemsPerStep: 12,
+		},
+	})
+	if err != nil {
+		t.Fatalf("REAL-001 solve failed: %v", err)
+	}
+	if !res.Report.Valid {
+		t.Fatalf("REAL-001 solve result invalid: %+v", res.Report.Issues)
+	}
+	if res.TotalPlaced < 120 || res.TotalPlaced+res.TotalUnplaced != 182 {
+		t.Fatalf("unexpected REAL-001 counts: placed=%d unplaced=%d util=%.2f%%", res.TotalPlaced, res.TotalUnplaced, res.TotalUtil*100)
+	}
+
+	// 核对图片数据与 expected-inventory.json / expected-precheck.json（REAL-TEST-019 / REAL-TEST-020）
+	invRaw, err := os.ReadFile(filepath.Join(baseDir, "expected-inventory.json"))
+	if err != nil {
+		t.Fatalf("read REAL-001 expected-inventory.json: %v", err)
+	}
+	var inv struct {
+		DiagramTotals struct {
+			Items       map[string]int `json:"items"`
+			TotalPlaced int            `json:"totalPlaced"`
+		} `json:"diagramTotals"`
+		OrderTotals struct {
+			Items       map[string]int `json:"items"`
+			TotalOrder  int            `json:"totalOrder"`
+		} `json:"orderTotals"`
+		ExpectedDiffs map[string]struct {
+			Diff   int    `json:"diff"`
+			Status string `json:"status"`
+		} `json:"expectedDiffs"`
+	}
+	if err := json.Unmarshal(invRaw, &inv); err != nil {
+		t.Fatalf("unmarshal expected-inventory: %v", err)
+	}
+	if inv.DiagramTotals.TotalPlaced != 170 || inv.OrderTotals.TotalOrder != 182 {
+		t.Fatalf("unexpected inventory totals: diagram=%d order=%d", inv.DiagramTotals.TotalPlaced, inv.OrderTotals.TotalOrder)
+	}
+	if inv.ExpectedDiffs["1"].Diff != 1 || inv.ExpectedDiffs["1"].Status != "OVER_PACKED" {
+		t.Fatalf("expected group 1 diff=+1 OVER_PACKED, got %+v", inv.ExpectedDiffs["1"])
+	}
+	if inv.ExpectedDiffs["6"].Diff != -13 || inv.ExpectedDiffs["6"].Status != "UNDER_PACKED" {
+		t.Fatalf("expected group 6 diff=-13 UNDER_PACKED, got %+v", inv.ExpectedDiffs["6"])
+	}
+
+	preRaw, err := os.ReadFile(filepath.Join(baseDir, "expected-precheck.json"))
+	if err != nil {
+		t.Fatalf("read REAL-001 expected-precheck.json: %v", err)
+	}
+	var expPre struct {
+		MaxVerticalLayers        int     `json:"maxVerticalLayers"`
+		RequiredFootprintM2      float64 `json:"requiredFootprintM2"`
+		AvailableFootprintM2     float64 `json:"availableFootprintM2"`
+		CanFitAllInSingleBox     bool    `json:"canFitAllInSingleContainer"`
+		DoorHeightCheck struct {
+			ThreeLayerHeightMm int    `json:"threeLayerHeightMm"`
+			DoorHeightMm       int    `json:"doorHeightMm"`
+			ExpectedErrorCode  string `json:"expectedErrorCode"`
+		} `json:"doorHeightCheck"`
+	}
+	if err := json.Unmarshal(preRaw, &expPre); err != nil {
+		t.Fatalf("unmarshal expected-precheck: %v", err)
+	}
+	if expPre.CanFitAllInSingleBox || expPre.MaxVerticalLayers != maxLayers {
+		t.Fatalf("unexpected expected-precheck: %+v", expPre)
+	}
+	if expPre.DoorHeightCheck.ThreeLayerHeightMm <= expPre.DoorHeightCheck.DoorHeightMm || expPre.DoorHeightCheck.ExpectedErrorCode != "E09" {
+		t.Fatalf("unexpected doorHeightCheck: %+v", expPre.DoorHeightCheck)
 	}
 }
