@@ -1,0 +1,196 @@
+{
+  "schemaVersion": "2.0",
+  "cases": [
+    {
+      "caseId": "V01-full-container",
+      "description": "附录 E.1 基础满箱测试（4件完全合法）",
+      "container": {"name": "TEST-2000", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [{"code": "A", "name": "A", "lengthMm": 1000, "widthMm": 1000, "heightMm": 500, "quantity": 4, "weightKg": 50, "maxLoadKg": 100, "levelTag": "ANY", "orientations": ["xyz"], "priority": "NORMAL"}],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "maxLoadKg": 100, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "A-02", "itemCode": "A", "itemNo": 2, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "maxLoadKg": 100, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2},
+        {"id": "A-03", "itemCode": "A", "itemNo": 3, "x": 1000, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "maxLoadKg": 100, "levelTag": "ANY", "priority": "NORMAL", "seq": 3, "step": 3},
+        {"id": "A-04", "itemCode": "A", "itemNo": 4, "x": 1000, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "maxLoadKg": 100, "levelTag": "ANY", "priority": "NORMAL", "seq": 4, "step": 4}
+      ],
+      "expected": {"valid": true, "fullyVerified": true, "requiredCodes": []}
+    },
+    {
+      "caseId": "V02-top-on-ground",
+      "description": "T06 TOP 货物放在地面合法",
+      "container": {"name": "TEST-1000", "lengthMm": 1000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [{"code": "T", "name": "TopBox", "lengthMm": 1000, "widthMm": 1000, "heightMm": 500, "quantity": 1, "weightKg": 10, "levelTag": "TOP", "orientations": ["xyz"], "priority": "NORMAL"}],
+      "placements": [
+        {"id": "T-01", "itemCode": "T", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "TOP", "priority": "NORMAL", "seq": 1, "step": 1}
+      ],
+      "expected": {"valid": true, "fullyVerified": true, "requiredCodes": []}
+    },
+    {
+      "caseId": "E01-out-of-bounds",
+      "description": "T01 货物超出箱体 1mm",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 1001, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E01"]}
+    },
+    {
+      "caseId": "E02-overlap",
+      "description": "T02 两货物正体积重叠 1mm",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "A-02", "itemCode": "A", "itemNo": 2, "x": 999, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E02"]}
+    },
+    {
+      "caseId": "E03-support-74",
+      "description": "T04 支撑率 74% 不满足 75%",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 740, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E03"]}
+    },
+    {
+      "caseId": "E04-top-air-gap",
+      "description": "T08 TOP 上方架空放置货物（严格 NO_CARGO_ABOVE）",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "S-01", "itemCode": "S", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 800, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "T-01", "itemCode": "T", "itemNo": 1, "x": 800, "y": 0, "z": 0, "l": 400, "w": 1000, "h": 300, "orient": "xyz", "weightKg": 10, "levelTag": "TOP", "priority": "NORMAL", "seq": 2, "step": 2},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 400, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 3, "step": 3}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E04"]}
+    },
+    {
+      "caseId": "E05-bottom-mixed",
+      "description": "T09/E.3 BOTTOM 货物下方存在 ANY 支撑物",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 500, "h": 500, "orient": "xyz", "weightKg": 30, "levelTag": "BOTTOM", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 500, "z": 0, "l": 1000, "w": 500, "h": 500, "orient": "xyz", "weightKg": 30, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2},
+        {"id": "C-01", "itemCode": "C", "itemNo": 1, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 20, "levelTag": "BOTTOM", "priority": "NORMAL", "seq": 3, "step": 3}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E05"]}
+    },
+    {
+      "caseId": "E06-orientation",
+      "description": "T11 使用禁止朝向",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [{"code": "A", "name": "A", "lengthMm": 800, "widthMm": 600, "heightMm": 400, "quantity": 1, "weightKg": 10, "levelTag": "ANY", "orientations": ["xyz"], "priority": "NORMAL"}],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 600, "w": 800, "h": 400, "orient": "yxz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E06"]}
+    },
+    {
+      "caseId": "E07-multilayer-load",
+      "description": "T14/E.4 多层累计承压超过上限",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1500, "doorWidthMm": 1000, "doorHeightMm": 1500, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "maxLoadKg": 45, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 30, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2},
+        {"id": "C-01", "itemCode": "C", "itemNo": 1, "x": 0, "y": 0, "z": 1000, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 20, "levelTag": "ANY", "priority": "NORMAL", "seq": 3, "step": 3}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E07"]}
+    },
+    {
+      "caseId": "E08-unreachable",
+      "description": "T15/E.5 靠门货物先装入阻挡内部货物路径",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 1000, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 1000, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 1000, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E08"]}
+    },
+    {
+      "caseId": "E09-door-width",
+      "description": "T17/E.6 货物 Y 坐标超出门口净宽范围",
+      "container": {"name": "20GP", "lengthMm": 5898, "widthMm": 2352, "heightMm": 2393, "doorWidthMm": 2340, "doorHeightMm": 2280, "maxWeightKg": 28000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 600, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E09"]}
+    },
+    {
+      "caseId": "E10-cog-outside-hull",
+      "description": "T18 重心投影位于支撑凸包之外",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.3, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 400, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 50, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E10"]}
+    },
+    {
+      "caseId": "E11-overweight",
+      "description": "T19 总重超出集装箱最大载重（v2.0 硬约束）",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 100, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 120, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E11"]}
+    },
+    {
+      "caseId": "E12-loading-support",
+      "description": "T20/E.7 上层先于下层装入",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 500, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1},
+        {"id": "B-01", "itemCode": "B", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 2}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E12"]}
+    },
+    {
+      "caseId": "E14-seq-step",
+      "description": "T22/T23 seq 重复或 step 倒退",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 2},
+        {"id": "A-02", "itemCode": "A", "itemNo": 2, "x": 1000, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": 10, "levelTag": "ANY", "priority": "NORMAL", "seq": 2, "step": 1}
+      ],
+      "expected": {"valid": false, "requiredCodes": ["E14"]}
+    },
+    {
+      "caseId": "W01-unknown-weight",
+      "description": "T24 重量未知时合法但 fullyVerified=false 并输出 W01",
+      "container": {"name": "TEST", "lengthMm": 2000, "widthMm": 1000, "heightMm": 1000, "doorWidthMm": 1000, "doorHeightMm": 1000, "maxWeightKg": 1000, "loadingMode": "DOOR"},
+      "rules": {"minSupportRatio": 0.75, "toleranceMm": 1, "requireCogInSupport": true, "topPolicy": "NO_CARGO_ABOVE", "cogLimit": {"x": 0.1, "y": 0.05}},
+      "items": [],
+      "placements": [
+        {"id": "A-01", "itemCode": "A", "itemNo": 1, "x": 0, "y": 0, "z": 0, "l": 1000, "w": 1000, "h": 500, "orient": "xyz", "weightKg": null, "levelTag": "ANY", "priority": "NORMAL", "seq": 1, "step": 1}
+      ],
+      "expected": {"valid": true, "fullyVerified": false, "requiredCodes": ["W01"]}
+    }
+  ]
+}
