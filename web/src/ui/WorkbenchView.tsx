@@ -2,54 +2,77 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
+  Box,
+  Calculator,
   Camera,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
   Download,
   Eye,
-  FileSpreadsheet,
+  EyeOff,
+  FileCode2,
   FileText,
-  GitBranch,
+  Focus,
+  Grid2x2,
   Layers,
+  Maximize,
   Move,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
-  RefreshCw,
   RotateCcw,
+  Route,
   Save,
   Scissors,
-  ShieldAlert,
+  Search,
+  Settings,
   ShieldCheck,
   SkipBack,
   SkipForward,
+  Smartphone,
   Square,
   Star,
-  Trash2,
   Undo2,
   Upload,
+  Video,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { AnimationController } from '../anim/AnimationController';
-import { SceneManager, type CameraPreset } from '../render/SceneManager';
-import { buildStepPrefixStats, formatStepsLocal } from '../steps/stepFormatter';
+import type { LayerFilterMode, SupportAnalysis } from '../render/CargoRenderer';
+import { getItemColorHex } from '../render/palette';
+import { SceneManager } from '../render/SceneManager';
+import { formatStepsLocal } from '../steps/stepFormatter';
 import { useAppStore } from '../store/useAppStore';
 import {
   ALL_ORIENTATIONS,
   type BudgetMode,
+  type CameraPreset,
   type ColorMode,
+  type ContainerDisplayMode,
+  type HoverInfo,
   type OrderItem,
   type Orientation,
+  type PathDisplayMode,
   type Plan,
   type Placement,
+  type PrecheckResult,
   type SolveMode,
   type SolveObjective,
   type TaskProgress,
   type UnplacedItem,
   type ValidationReport,
 } from '../types';
+import { exportPlanDxf } from '../utils/exportDxf';
 import { exportPlanPdf } from '../utils/exportPdf';
+import { startCanvasVideoRecording, type VideoRecorderHandle } from '../utils/recordVideo';
 import { applyOrient, validatePlanTS } from '../validator/validator';
 
 /** 计算一键落地/贴合下方最高支撑面的目标 Z 坐标 (mm) */
@@ -92,19 +115,50 @@ function rotatePlacementOrient(p: Placement, nextOrient: Orientation, items?: Or
   }
   const dims = applyOrient(orig[0], orig[1], orig[2], nextOrient);
   if (!dims) return p;
-  return { ...p, orient: nextOrient, l: dims[0], w: dims[1], h: dims[2] };
+  const [nl, nw, nh] = dims;
+  return { ...p, l: nl, w: nw, h: nh, orient: nextOrient };
 }
 
-function pickHighlightColor(itemId: string, report: ValidationReport | null): number {
-  if (!report) return 0x10b981;
-  const related = report.issues.filter((iss) => iss.itemIds.includes(itemId));
-  if (related.some((i) => i.level === 'ERROR')) return 0xef4444;
-  if (related.some((i) => i.level === 'WARNING')) return 0xf59e0b;
-  return 0x10b981;
+/** 按物理装载顺序重排 seq 与 step，防止 3D 微调后触发 E08/E12 假阳性报错 */
+function reorderForLoading(placements: Placement[]): Placement[] {
+  const sorted = placements.slice().sort((a, b) => {
+    if (a.x !== b.x) return a.x - b.x;
+    if (a.z !== b.z) return a.z - b.z;
+    if (a.y !== b.y) return a.y - b.y;
+    return a.id.localeCompare(b.id);
+  });
+  let step = 0;
+  let lastKey = '';
+  let stepCount = 0;
+  return sorted.map((p, idx) => {
+    const key = `${p.itemCode}|${p.z}|${p.orient}`;
+    if (key !== lastKey || stepCount >= 12) {
+      step++;
+      stepCount = 0;
+      lastKey = key;
+    }
+    stepCount++;
+    return { ...p, seq: idx + 1, step };
+  });
 }
+
+const UNPLACED_REASON_LABELS: Record<string, string> = {
+  TOO_LARGE: '货物大于箱体或无法通过箱门',
+  OVERWEIGHT: '超过当前可用载重',
+  RULE_CONFLICT: '物理或层级规则冲突',
+  UNREACHABLE: '目标空间存在但路径不可达',
+  NO_SPACE: '当前搜索未找到合法空间',
+  MAX_CONTAINERS: '已达到最大箱数',
+  TIME_LIMIT: '求解预算耗尽',
+  CANCELED: '任务取消，搜索未完成',
+};
+
+type LeftTab = 'cargo' | 'display' | 'clip';
+type RightTab = 'stats' | 'detail' | 'unplaced' | 'issues';
 
 export function WorkbenchView() {
   const {
+    theme,
     orders,
     setOrders,
     currentOrderId,
@@ -117,12 +171,37 @@ export function WorkbenchView() {
     setCurrentPlan,
     selectedPlacement,
     setSelectedPlacement,
+    selectedIds,
+    setSelectedIds,
+    highlightedItemCode,
+    setHighlightedItemCode,
+    hiddenItemCodes,
+    toggleHiddenItemCode,
+    clearHiddenItemCodes,
     taskProgress,
     setTaskProgress,
     colorMode,
     setColorMode,
+    containerMode,
+    setContainerMode,
+    showEdges,
+    setShowEdges,
+    showGrid,
+    setShowGrid,
+    showAxes,
+    setShowAxes,
+    showDimensions,
+    setShowDimensions,
+    showCog,
+    setShowCog,
+    showTargetOutline,
+    setShowTargetOutline,
+    pathMode,
+    setPathMode,
     ghostMode,
     setGhostMode,
+    cameraMode,
+    setCameraMode,
     animationEnabled,
     setAnimationEnabled,
     speed,
@@ -131,243 +210,254 @@ export function WorkbenchView() {
     activeStep,
     totalSteps,
     playbackMode,
+    arrivedCount,
     setPlaybackSnapshot,
     clipX,
     clipY,
     clipZ,
     setClip,
+    resetClip,
+    leftPanelWidth,
+    setLeftPanelWidth,
+    rightPanelWidth,
+    setRightPanelWidth,
+    leftPanelCollapsed,
+    setLeftPanelCollapsed,
+    rightPanelCollapsed,
+    setRightPanelCollapsed,
+    fieldMode,
+    setFieldMode,
+    boxViewStates,
+    saveBoxViewState,
   } = useAppStore();
 
-  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const sceneHostRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<SceneManager | null>(null);
   const animRef = useRef<AnimationController | null>(null);
-  const esRef = useRef<EventSource | null>(null);
+  const sseRef = useRef<EventSource | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const recorderRef = useRef<VideoRecorderHandle | null>(null);
+  const importSolutionRef = useRef<HTMLInputElement | null>(null);
+  const orderReqSeqRef = useRef(0);
+  const planReqSeqRef = useRef(0);
 
-  // 求解参数表单
-  const [budgetMode, setBudgetMode] = useState<BudgetMode>('TIME');
-  const [timeBudgetSec, setTimeBudgetSec] = useState(5);
-  const [maxEvaluations, setMaxEvaluations] = useState(800);
-  const [seed, setSeed] = useState('');
-  const [blockBuild, setBlockBuild] = useState(true);
+  // 面板 Tab 与搜索
+  const [leftTab, setLeftTab] = useState<LeftTab>('cargo');
+  const [rightTab, setRightTab] = useState<RightTab>('stats');
+  const [cargoSearch, setCargoSearch] = useState('');
+  const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [webglError, setWebglError] = useState<string | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+
+  // 分层查看（§16.3）与孤立查看（§15.7）
+  const [layerFilterZ, setLayerFilterZ] = useState<number | null>(null);
+  const [layerFilterMode, setLayerFilterMode] = useState<LayerFilterMode>('EXACT');
+  const [isolatedIds, setIsolatedIds] = useState<string[] | null>(null);
+
+  // 求解配置与预检弹窗（§8.2）
+  const [showSolveConfig, setShowSolveConfig] = useState(false);
+  const [precheckModal, setPrecheckModal] = useState<PrecheckResult | null>(null);
   const [solveMode, setSolveMode] = useState<SolveMode>('SINGLE');
   const [solveObjective, setSolveObjective] = useState<SolveObjective>('VOLUME');
-  const [maxContainers, setMaxContainers] = useState(1);
+  const [maxContainers, setMaxContainers] = useState(3);
+  const [budgetMode, setBudgetMode] = useState<BudgetMode>('TIME');
+  const [timeBudgetMs, setTimeBudgetMs] = useState(3500);
+  const [maxEvaluations, setMaxEvaluations] = useState(400);
 
-  const [solving, setSolving] = useState(false);
-  const [activeTaskId, setActiveTaskId] = useState<number | null>(null);
-  const [showClip, setShowClip] = useState(false);
-  const [rightTab, setRightTab] = useState<'step' | 'issues' | 'unplaced'>('step');
-  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  // 订单详情与消息
+  const [orderDetail, setOrderDetail] = useState<{ items?: OrderItem[]; revision: number } | null>(null);
+  const [banner, setBanner] = useState<{ type: 'ok' | 'err' | 'info'; text: string } | null>(null);
 
-  // 3D 单件拖拽微调 + 实时碰撞/支撑校验状态
+  // 3D 单件拖拽微调模式（MANUAL）
   const [editMode, setEditMode] = useState(false);
   const [snapMm, setSnapMm] = useState(10);
-  const [draftPlacements, setDraftPlacements] = useState<Placement[]>([]);
-  const [editHistory, setEditHistory] = useState<Placement[][]>([]);
+  const [draftPlacements, setDraftPlacements] = useState<Placement[] | null>(null);
+  const [draftUndoStack, setDraftUndoStack] = useState<Placement[][]>([]);
   const [liveReport, setLiveReport] = useState<ValidationReport | null>(null);
-  const [savingEdit, setSavingEdit] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [supportInfo, setSupportInfo] = useState<SupportAnalysis | null>(null);
 
-  // 供 SceneManager 回调安全读取最新状态（避免闭包陈旧）
   const editModeRef = useRef(editMode);
   editModeRef.current = editMode;
-  const currentPlanRef = useRef(currentPlan);
+  const draftPlacementsRef = useRef<Placement[] | null>(draftPlacements);
+  draftPlacementsRef.current = draftPlacements;
+  const currentPlanRef = useRef<Plan | null>(currentPlan);
   currentPlanRef.current = currentPlan;
-  const draftRef = useRef(draftPlacements);
-  draftRef.current = draftPlacements;
+  const selectedIdsRef = useRef<string[]>(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  const cameraModeRef = useRef(cameraMode);
+  cameraModeRef.current = cameraMode;
 
-  const currentOrder = useMemo(
-    () => orders.find((o) => o.id === currentOrderId) ?? null,
-    [orders, currentOrderId],
-  );
-
-  const showBanner = (type: 'ok' | 'err', text: string) => {
-    setBanner({ type, text });
-    window.setTimeout(() => setBanner(null), 4000);
+  const showToast = (text: string) => {
+    setToastMsg(text);
+    window.setTimeout(() => {
+      setToastMsg((cur) => (cur === text ? null : cur));
+    }, 2200);
   };
 
-  /** 按物理装载顺序 (X ASC, Z ASC, Y ASC) 重排 seq 与 step，确保微调实时校验不误报 E08/E12 */
-  const reorderForLoading = (list: Placement[], maxItemsPerStep: number): Placement[] => {
-    const sorted = list
-      .map((p) => ({ ...p }))
-      .sort((a, b) => a.x - b.x || a.z - b.z || a.y - b.y || a.id.localeCompare(b.id));
-    const cap = maxItemsPerStep > 0 ? maxItemsPerStep : 12;
-    let step = 1;
-    let count = 0;
-    for (let i = 0; i < sorted.length; i++) {
-      if (i > 0) {
-        const prev = sorted[i - 1];
-        const same =
-          sorted[i].itemCode === prev.itemCode &&
-          sorted[i].orient === prev.orient &&
-          sorted[i].z === prev.z &&
-          count < cap;
-        if (!same) {
-          step++;
-          count = 0;
-        }
-      }
-      count++;
-      sorted[i].seq = i + 1;
-      sorted[i].step = step;
+  // 拉取单个箱体完整方案并保存/恢复独立视角与步骤（§9.4 & §30.7 防竞态）
+  const selectPlanById = async (planId: number) => {
+    const reqSeq = ++planReqSeqRef.current;
+    const prev = currentPlanRef.current;
+    if (prev && sceneRef.current) {
+      const pose = sceneRef.current.getCameraPose();
+      saveBoxViewState(prev.planId, {
+        completedStep: useAppStore.getState().completedStep,
+        selectedId: useAppStore.getState().selectedPlacement?.id ?? null,
+        cameraPosition: pose.position,
+        cameraTarget: pose.target,
+        clipX: useAppStore.getState().clipX,
+        clipY: useAppStore.getState().clipY,
+        clipZ: useAppStore.getState().clipZ,
+      });
     }
-    return sorted;
+    try {
+      const fullPlan = await api.getPlan(planId);
+      if (reqSeq !== planReqSeqRef.current) return;
+      setCurrentPlan(fullPlan);
+    } catch (e) {
+      if (reqSeq !== planReqSeqRef.current) return;
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '加载单箱详情失败' });
+    }
   };
 
-  /** 执行实时本地同源校验并同步 3D 颜色与高亮框 */
-  const runLiveValidation = (nextPlacements: Placement[], focusItemId?: string | null) => {
+  const evaluateDraft = (list: Placement[]): ValidationReport | null => {
     const plan = currentPlanRef.current;
     if (!plan) return null;
-    const ordered = reorderForLoading(nextPlacements, plan.rules?.maxItemsPerStep ?? 12);
-    const rep = validatePlanTS(plan.container, plan.rules, ordered, plan.items ?? []);
-    setLiveReport(rep);
-    sceneRef.current?.setIssues(rep.issues);
-    if (focusItemId) {
-      sceneRef.current?.setHighlightColor(pickHighlightColor(focusItemId, rep));
-    }
-    return rep;
+    const reordered = reorderForLoading(list);
+    const report = validatePlanTS(plan.container, plan.rules, reordered, orderDetail?.items);
+    setLiveReport(report);
+    sceneRef.current?.setIssues(report.issues);
+    return report;
   };
 
-  // 同步当前订单的默认求解模式与目标
-  useEffect(() => {
-    if (!currentOrder) return;
-    setSolveMode(currentOrder.mode);
-    setSolveObjective(currentOrder.objective);
-    setMaxContainers(currentOrder.maxContainers || 1);
-  }, [currentOrder?.id]);
+  const getHighlightColorForItem = (itemId: string, report: ValidationReport | null): number => {
+    if (!report) return 0xfacc15;
+    const hasErr = report.issues.some((i) => i.level === 'ERROR' && i.itemIds.includes(itemId));
+    if (hasErr) return 0xef4444;
+    const hasWarn = report.issues.some((i) => i.level === 'WARNING' && i.itemIds.includes(itemId));
+    if (hasWarn) return 0xf59e0b;
+    return 0x22c55e;
+  };
 
-  // 初始化 3D 场景与动画控制器
+  // 初始化 three.js SceneManager 与 AnimationController（§30.5 WebGL 不可用友好降级）
   useEffect(() => {
-    const el = canvasHostRef.current;
-    if (!el) return;
+    if (!mountRef.current) return;
+    let sm: SceneManager | null = null;
+    try {
+      sm = new SceneManager(mountRef.current, {
+        onPick: (p, additive) => {
+          setSupportInfo(null);
+          sm?.highlightSupportRelations(null);
+          if (!p) {
+            setSelectedPlacement(null);
+            setSelectedIds([]);
+            sm?.setSelectedIds([]);
+            return;
+          }
+          let nextIds: string[];
+          if (additive && !editModeRef.current) {
+            const cur = selectedIdsRef.current;
+            nextIds = cur.includes(p.id) ? cur.filter((id) => id !== p.id) : [...cur, p.id];
+          } else {
+            nextIds = [p.id];
+          }
+          setSelectedIds(nextIds);
+          setSelectedPlacement(nextIds.length === 1 ? p : null);
+          sm?.setSelectedIds(nextIds);
+          setRightTab('detail');
+        },
+        onHover: (info) => setHoverInfo(info),
+        onUserOrbit: () => {
+          if (cameraModeRef.current === 'FOLLOW') {
+            setCameraMode('FREE');
+            showToast('已切换为自由视角');
+          }
+        },
+        onDragStart: () => {
+          const cur = draftPlacementsRef.current;
+          if (cur) {
+            setDraftUndoStack((prev) => [...prev.slice(-19), cur.map((item) => ({ ...item }))]);
+          }
+        },
+        onDragChange: (updated) => {
+          const cur = draftPlacementsRef.current;
+          if (!cur) return;
+          const next = cur.map((item) => (item.id === updated.id ? { ...updated } : item));
+          draftPlacementsRef.current = next;
+          setDraftPlacements(next);
+          setSelectedPlacement({ ...updated });
+          const rep = evaluateDraft(next);
+          sm?.setHighlightColor(getHighlightColorForItem(updated.id, rep));
+        },
+        onDragEnd: (updated) => {
+          const cur = draftPlacementsRef.current;
+          if (!cur) return;
+          const rep = evaluateDraft(cur);
+          sm?.setHighlightColor(getHighlightColorForItem(updated.id, rep));
+        },
+      });
+      sm.setTheme(theme);
+      sceneRef.current = sm;
+      setWebglError(null);
+    } catch (err) {
+      setWebglError(err instanceof Error ? err.message : 'WebGL 初始化失败');
+    }
 
-    const sm = new SceneManager(el, {
-      onPick: (p) => {
-        setSelectedPlacement(p);
-        if (editModeRef.current && p) {
-          const rep = runLiveValidation(draftRef.current, p.id);
-          sm.setSelected(p.id, pickHighlightColor(p.id, rep));
-        } else {
-          sm.setSelected(p?.id ?? null);
+    const ac = new AnimationController(
+      (frame) => {
+        sm?.setCompletedStep(frame.completedStep, frame.overrides);
+        sm?.updateActiveMotion(frame.activeItems);
+      },
+      (snap) => {
+        setPlaybackSnapshot(snap);
+      },
+      (_step, list) => {
+        if (cameraModeRef.current === 'FOLLOW') {
+          sm?.focusOnStep(list);
         }
       },
-      onDragStart: () => {
-        if (!editModeRef.current) return;
-        const snapshot = draftRef.current.map((item) => ({ ...item }));
-        setEditHistory((prev) => [...prev.slice(-29), snapshot]);
-      },
-      onDragChange: (updated) => {
-        if (!editModeRef.current) return;
-        const next = draftRef.current.map((item) => (item.id === updated.id ? { ...updated } : item));
-        draftRef.current = next;
-        setDraftPlacements(next);
-        setSelectedPlacement({ ...updated });
-        runLiveValidation(next, updated.id);
-      },
-      onDragEnd: (updated) => {
-        if (!editModeRef.current) return;
-        const next = draftRef.current.map((item) => (item.id === updated.id ? { ...updated } : item));
-        draftRef.current = next;
-        setDraftPlacements(next);
-        setSelectedPlacement({ ...updated });
-        runLiveValidation(next, updated.id);
-      },
-    });
-    const ac = new AnimationController(
-      (step, overrides) => sm.setCompletedStep(step, overrides),
-      (snap) => setPlaybackSnapshot(snap),
     );
-    sceneRef.current = sm;
     animRef.current = ac;
 
     return () => {
+      sseRef.current?.close();
+      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+      recorderRef.current?.stop();
       ac.dispose();
-      sm.dispose();
-      sceneRef.current = null;
+      sm?.dispose();
       animRef.current = null;
+      sceneRef.current = null;
     };
   }, []);
 
-  // 清理 SSE
+  // 同步主题与各项显示设置到 SceneManager
   useEffect(() => {
-    return () => {
-      esRef.current?.close();
-      esRef.current = null;
-    };
-  }, []);
-
-  // 订单切换时加载历史方案组
-  const loadSolutionsForOrder = async (orderId: number, autoSelectSetId?: number) => {
-    try {
-      const list = await api.listSolutions(orderId);
-      setSolutions(list);
-      const targetId =
-        autoSelectSetId ??
-        list.find((s) => s.adopted)?.id ??
-        list[0]?.id ??
-        null;
-      if (targetId != null) {
-        await selectSolutionSet(targetId);
-      } else {
-        setCurrentSolution(null);
-        setCurrentPlan(null);
-      }
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '加载方案列表失败');
-    }
-  };
-
-  const selectPlanById = async (planId: number) => {
-    try {
-      const fullPlan = await api.getPlan(planId);
-      setCurrentPlan({
-        ...fullPlan,
-        placements: fullPlan.placements ?? [],
-        issues: fullPlan.issues ?? [],
-      });
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '加载单箱明细失败');
-    }
-  };
-
-  const selectSolutionSet = async (setId: number) => {
-    try {
-      const detail = await api.getSolution(setId);
-      setCurrentSolution(detail);
-      const firstPlan = detail.plans?.[0] ?? null;
-      if (firstPlan) {
-        await selectPlanById(firstPlan.planId);
-      } else {
-        setCurrentPlan(null);
-      }
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '加载方案详情失败');
-    }
-  };
+    sceneRef.current?.setTheme(theme);
+  }, [theme]);
 
   useEffect(() => {
-    if (currentOrderId != null) {
-      void loadSolutionsForOrder(currentOrderId);
-    }
-  }, [currentOrderId]);
+    sceneRef.current?.setContainerDisplayOptions({
+      mode: containerMode,
+      showGrid,
+      showAxes,
+      showDimensions,
+    });
+  }, [containerMode, showGrid, showAxes, showDimensions]);
 
-  // 当前单箱方案切换 -> 退出微调模式并刷新 3D 场景与动画器
   useEffect(() => {
-    const sm = sceneRef.current;
-    const ac = animRef.current;
-    setEditMode(false);
-    setDraftPlacements([]);
-    setEditHistory([]);
-    setLiveReport(null);
-    if (!sm || !ac || !currentPlan) return;
-    sm.setEditMode(false);
-    sm.loadPlan(currentPlan);
-    sm.setColorMode(colorMode);
-    sm.setGhostMode(ghostMode);
-    ac.loadPlan(currentPlan.container, currentPlan.placements);
-    setClip('x', 1);
-    setClip('y', 1);
-    setClip('z', 1);
-  }, [currentPlan?.planId]);
+    sceneRef.current?.setShowEdges(showEdges);
+  }, [showEdges]);
+
+  useEffect(() => {
+    sceneRef.current?.setShowCog(showCog);
+  }, [showCog]);
+
+  useEffect(() => {
+    sceneRef.current?.setPathOptions(pathMode, showTargetOutline);
+  }, [pathMode, showTargetOutline]);
 
   useEffect(() => {
     sceneRef.current?.setColorMode(colorMode);
@@ -378,6 +468,120 @@ export function WorkbenchView() {
   }, [ghostMode]);
 
   useEffect(() => {
+    sceneRef.current?.setFilterState(highlightedItemCode, hiddenItemCodes);
+  }, [highlightedItemCode, hiddenItemCodes]);
+
+  useEffect(() => {
+    sceneRef.current?.setIsolatedIds(isolatedIds);
+  }, [isolatedIds]);
+
+  useEffect(() => {
+    sceneRef.current?.setLayerFilter(layerFilterZ, layerFilterZ === null ? 'ALL' : layerFilterMode);
+  }, [layerFilterZ, layerFilterMode]);
+
+  useEffect(() => {
+    sceneRef.current?.setClipping(clipX, clipY, clipZ);
+  }, [clipX, clipY, clipZ]);
+
+  // §26.6 工作台键盘快捷键（输入框/弹窗激活时自动跳过）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (fieldMode) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === 'Escape') {
+        if (precheckModal) {
+          setPrecheckModal(null);
+          return;
+        }
+        if (showSolveConfig) {
+          setShowSolveConfig(false);
+          return;
+        }
+        if (isolatedIds) {
+          setIsolatedIds(null);
+          showToast('已退出孤立查看');
+          return;
+        }
+        setSelectedIds([]);
+        setSelectedPlacement(null);
+        setSupportInfo(null);
+        sceneRef.current?.setSelectedIds([]);
+        sceneRef.current?.highlightSupportRelations(null);
+        return;
+      }
+
+      if (precheckModal) return;
+
+      switch (e.key) {
+        case ' ':
+          e.preventDefault();
+          animRef.current?.togglePlayPause();
+          break;
+        case 'ArrowLeft':
+          e.preventDefault();
+          animRef.current?.prevStep();
+          break;
+        case 'ArrowRight':
+          e.preventDefault();
+          animRef.current?.nextStep();
+          break;
+        case 'Home':
+          e.preventDefault();
+          animRef.current?.seekToStep(0);
+          break;
+        case 'End':
+          e.preventDefault();
+          animRef.current?.seekToStep(useAppStore.getState().totalSteps);
+          break;
+        case 'f':
+        case 'F': {
+          const sel = useAppStore.getState().selectedPlacement;
+          if (sel) sceneRef.current?.focusOnPlacement(sel);
+          break;
+        }
+        case 'r':
+        case 'R':
+          setCameraMode('FREE');
+          sceneRef.current?.setCameraPreset('ISO', true);
+          break;
+        case '1':
+          setCameraMode('FREE');
+          sceneRef.current?.setCameraPreset('ISO', true);
+          break;
+        case '2':
+          setCameraMode('FREE');
+          sceneRef.current?.setCameraPreset('TOP', true);
+          break;
+        case '3':
+          setCameraMode('FREE');
+          sceneRef.current?.setCameraPreset('LEFT', true);
+          break;
+        case '4':
+          setCameraMode('FREE');
+          sceneRef.current?.setCameraPreset('RIGHT', true);
+          break;
+        case '5':
+          setCameraMode('FREE');
+          sceneRef.current?.setCameraPreset('DOOR', true);
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fieldMode, precheckModal, showSolveConfig, isolatedIds]);
+
+  useEffect(() => {
     animRef.current?.setSpeed(speed);
   }, [speed]);
 
@@ -386,1429 +590,2135 @@ export function WorkbenchView() {
   }, [animationEnabled]);
 
   useEffect(() => {
-    sceneRef.current?.setClipping(clipX, clipY, clipZ);
-  }, [clipX, clipY, clipZ]);
+    sceneRef.current?.setEditMode(editMode);
+  }, [editMode]);
 
   useEffect(() => {
     sceneRef.current?.setSnapMm(snapMm);
   }, [snapMm]);
 
-  // 键盘快捷键（§11.8：输入框聚焦时严格忽略；编辑模式下支持 Ctrl+Z 撤销）
+  // 切换订单时加载订单详情与历史方案（§30.7 防竞态版本号）
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (editMode && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        handleUndoEdit();
+    const reqSeq = ++orderReqSeqRef.current;
+    if (!currentOrderId) {
+      setOrderDetail(null);
+      setSolutions([]);
+      setCurrentSolution(null);
+      setCurrentPlan(null);
+      return;
+    }
+    void (async () => {
+      try {
+        const [ord, sols] = await Promise.all([
+          api.getOrder(currentOrderId),
+          api.listSolutions(currentOrderId),
+        ]);
+        if (reqSeq !== orderReqSeqRef.current) return;
+        setOrderDetail(ord);
+        setSolveMode(ord.mode);
+        setSolveObjective(ord.objective);
+        setMaxContainers(ord.maxContainers || 3);
+        setSolutions(sols);
+        if (sols.length > 0) {
+          const full = await api.getSolution(sols[0].id);
+          if (reqSeq !== orderReqSeqRef.current) return;
+          setCurrentSolution(full);
+          if (full.plans && full.plans.length > 0) {
+            await selectPlanById(full.plans[0].planId);
+          } else {
+            setCurrentPlan(null);
+          }
+        } else {
+          setCurrentSolution(null);
+          setCurrentPlan(null);
+        }
+      } catch (e) {
+        if (reqSeq !== orderReqSeqRef.current) return;
+        setBanner({ type: 'err', text: e instanceof Error ? e.message : '加载订单方案失败' });
+      }
+    })();
+  }, [currentOrderId]);
+
+  // 切换单箱 Plan 时加载 3D 场景与动画（恢复该箱独立视角与步骤）
+  useEffect(() => {
+    setEditMode(false);
+    setDraftPlacements(null);
+    setDraftUndoStack([]);
+    setLiveReport(null);
+    setSupportInfo(null);
+    setIsolatedIds(null);
+    setLayerFilterZ(null);
+
+    if (!currentPlan || !animRef.current) return;
+    const saved = boxViewStates[currentPlan.planId];
+    const restoreCam =
+      saved?.cameraPosition && saved?.cameraTarget
+        ? { position: saved.cameraPosition, target: saved.cameraTarget }
+        : undefined;
+    if (sceneRef.current) {
+      sceneRef.current.loadPlan(currentPlan, restoreCam);
+      sceneRef.current.setColorMode(colorMode);
+      sceneRef.current.setGhostMode(ghostMode);
+      sceneRef.current.setShowEdges(showEdges);
+      sceneRef.current.setShowCog(showCog);
+      sceneRef.current.setContainerDisplayOptions({
+        mode: containerMode,
+        showGrid,
+        showAxes,
+        showDimensions,
+      });
+    }
+    if (saved) {
+      setClip('x', saved.clipX);
+      setClip('y', saved.clipY);
+      setClip('z', saved.clipZ);
+    } else {
+      resetClip();
+    }
+    animRef.current.loadPlan(currentPlan.container, currentPlan.placements, saved?.completedStep);
+  }, [currentPlan]);
+
+  // 面板拖动调整宽度（§4.2）
+  const startResize = (side: 'left' | 'right', startX: number) => {
+    const startWidth = side === 'left' ? leftPanelWidth : rightPanelWidth;
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      if (side === 'left') setLeftPanelWidth(startWidth + dx);
+      else setRightPanelWidth(startWidth - dx);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // §8.2 求解前预检 -> 若有 ERROR 阻断，有 WARN 弹窗确认，否则直接求解
+  const handleSolve = async () => {
+    if (!currentOrderId) return;
+    setBanner(null);
+    setShowSolveConfig(false);
+    try {
+      const pre = await api.precheckOrder(currentOrderId);
+      const hasAlert = !pre.pass || pre.issues.some((i) => i.level === 'ERROR' || i.level === 'WARNING');
+      if (hasAlert) {
+        setPrecheckModal(pre);
         return;
       }
-      const ac = animRef.current;
-      if (!ac) return;
-      if (e.code === 'Space' && !editMode) {
-        e.preventDefault();
-        ac.togglePlayPause();
-      } else if (e.code === 'ArrowRight' && !editMode) {
-        e.preventDefault();
-        ac.nextStep();
-      } else if (e.code === 'ArrowLeft' && !editMode) {
-        e.preventDefault();
-        ac.prevStep();
-      } else if (e.code === 'Home' && !editMode) {
-        e.preventDefault();
-        ac.seekToStep(0);
-      } else if (e.code === 'End' && !editMode) {
-        e.preventDefault();
-        ac.seekToStep(totalSteps);
-      } else if (e.code === 'Escape') {
-        setSelectedPlacement(null);
-        sceneRef.current?.setSelected(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [totalSteps, editMode, editHistory]);
-
-  // 3D 微调控制逻辑
-  const enterEditMode = () => {
-    if (!currentPlan) return;
-    animRef.current?.pause();
-    animRef.current?.seekToStep(totalSteps);
-    const cloned = currentPlan.placements.map((p) => ({ ...p }));
-    draftRef.current = cloned;
-    setDraftPlacements(cloned);
-    setEditHistory([]);
-    setEditMode(true);
-    sceneRef.current?.setEditMode(true);
-    const rep = runLiveValidation(cloned, selectedPlacement?.id ?? null);
-    if (selectedPlacement) {
-      sceneRef.current?.setSelected(selectedPlacement.id, pickHighlightColor(selectedPlacement.id, rep));
-    }
-    showBanner('ok', '已进入 3D 微调模式：点击任意货物拖动手柄调整位置，系统实时校验碰撞与支撑');
-  };
-
-  const exitEditMode = () => {
-    if (!currentPlan) return;
-    setEditMode(false);
-    setEditHistory([]);
-    setLiveReport(null);
-    setDraftPlacements([]);
-    draftRef.current = [];
-    sceneRef.current?.setEditMode(false);
-    sceneRef.current?.syncAllPlacements(currentPlan.placements, currentPlan.issues ?? [], selectedPlacement?.id ?? null, 0xfacc15);
-    if (selectedPlacement) {
-      const orig = currentPlan.placements.find((p) => p.id === selectedPlacement.id) ?? null;
-      setSelectedPlacement(orig);
+      await executeSolve();
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '求解前预检失败' });
     }
   };
 
-  const applyManualItemEdit = (updated: Placement) => {
-    if (!editMode) return;
-    const prevSnap = draftRef.current.map((p) => ({ ...p }));
-    setEditHistory((prev) => [...prev.slice(-29), prevSnap]);
-    const next = draftRef.current.map((p) => (p.id === updated.id ? { ...updated } : p));
-    draftRef.current = next;
-    setDraftPlacements(next);
-    setSelectedPlacement({ ...updated });
-    const rep = runLiveValidation(next, updated.id);
-    sceneRef.current?.syncEditedPlacement(updated, rep?.issues, pickHighlightColor(updated.id, rep));
-  };
-
-  const handleUndoEdit = () => {
-    if (!editMode || editHistory.length === 0) return;
-    const prevSnap = editHistory[editHistory.length - 1];
-    setEditHistory((h) => h.slice(0, -1));
-    draftRef.current = prevSnap;
-    setDraftPlacements(prevSnap);
-    const rep = runLiveValidation(prevSnap, selectedPlacement?.id ?? null);
-    sceneRef.current?.syncAllPlacements(
-      prevSnap,
-      rep?.issues ?? [],
-      selectedPlacement?.id ?? null,
-      selectedPlacement ? pickHighlightColor(selectedPlacement.id, rep) : 0x10b981,
-    );
-    if (selectedPlacement) {
-      const cur = prevSnap.find((p) => p.id === selectedPlacement.id) ?? null;
-      setSelectedPlacement(cur ? { ...cur } : null);
+  // 提交求解 + SSE 实时进度订阅 + §30.6 断线轮询恢复
+  const executeSolve = async () => {
+    if (!currentOrderId) return;
+    setPrecheckModal(null);
+    setBanner(null);
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
-  };
-
-  const handleResetEdit = () => {
-    if (!editMode || !currentPlan) return;
-    const prevSnap = draftRef.current.map((p) => ({ ...p }));
-    setEditHistory((h) => [...h.slice(-29), prevSnap]);
-    const orig = currentPlan.placements.map((p) => ({ ...p }));
-    draftRef.current = orig;
-    setDraftPlacements(orig);
-    const rep = runLiveValidation(orig, selectedPlacement?.id ?? null);
-    sceneRef.current?.syncAllPlacements(
-      orig,
-      rep?.issues ?? [],
-      selectedPlacement?.id ?? null,
-      selectedPlacement ? pickHighlightColor(selectedPlacement.id, rep) : 0x10b981,
-    );
-    if (selectedPlacement) {
-      const cur = orig.find((p) => p.id === selectedPlacement.id) ?? null;
-      setSelectedPlacement(cur ? { ...cur } : null);
-    }
-  };
-
-  const handleDropSelected = () => {
-    if (!editMode || !selectedPlacement) return;
-    const z = computeDropZ(selectedPlacement, draftRef.current);
-    if (z === selectedPlacement.z) return;
-    applyManualItemEdit({ ...selectedPlacement, z });
-  };
-
-  const handleSaveManualEdit = async () => {
-    if (!currentOrder || !currentSolution || !currentPlan || !editMode) return;
-    if (liveReport && liveReport.errorCount > 0) {
-      const ok = window.confirm(
-        `当前微调方案存在 ${liveReport.errorCount} 项碰撞/支撑/越界错误，仍要保存为新的微调方案记录吗？`,
-      );
-      if (!ok) return;
-    }
-    setSavingEdit(true);
     try {
-      const derived = await api.deriveSolution(
-        currentSolution.id,
-        `${currentSolution.name} (3D微调)`,
-        [{ containerNo: currentPlan.containerNo, placements: draftRef.current }],
-      );
-      setEditMode(false);
-      setEditHistory([]);
-      setLiveReport(null);
-      sceneRef.current?.setEditMode(false);
-      await loadSolutionsForOrder(currentOrder.id, derived.id);
-      showBanner(
-        derived.errorCount === 0 ? 'ok' : 'err',
-        `微调方案已保存（服务端校验：错误 ${derived.errorCount}，警告 ${derived.warningCount}）`,
-      );
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '保存微调方案失败');
-    } finally {
-      setSavingEdit(false);
-    }
-  };
-
-  const activePlacements = editMode ? draftPlacements : currentPlan?.placements ?? [];
-
-  const dirtyCount = useMemo(() => {
-    if (!editMode || !currentPlan) return 0;
-    const origMap = new Map(currentPlan.placements.map((p) => [p.id, p]));
-    let cnt = 0;
-    for (const p of draftPlacements) {
-      const o = origMap.get(p.id);
-      if (!o || o.x !== p.x || o.y !== p.y || o.z !== p.z || o.orient !== p.orient) cnt++;
-    }
-    return cnt;
-  }, [editMode, currentPlan, draftPlacements]);
-
-  // 步骤说明 & 前缀和统计
-  const steps = useMemo(
-    () => (currentPlan ? formatStepsLocal(currentPlan.container, activePlacements) : []),
-    [currentPlan, activePlacements],
-  );
-  const prefixStats = useMemo(
-    () => (currentPlan ? buildStepPrefixStats(currentPlan.container, activePlacements) : []),
-    [currentPlan, activePlacements],
-  );
-  const displayStepNum = activeStep ?? completedStep;
-  const activeStepInfo = useMemo(
-    () => steps.find((s) => s.step === displayStepNum) ?? steps[0] ?? null,
-    [steps, displayStepNum],
-  );
-  const currentStat = prefixStats[Math.min(completedStep, Math.max(0, prefixStats.length - 1))] ?? null;
-
-  // 提交异步求解 + SSE 进度订阅
-  const handleSubmitSolve = async () => {
-    if (!currentOrder) return;
-    esRef.current?.close();
-    setSolving(true);
-    setTaskProgress(null);
-    try {
-      const resp = await api.submitSolve(currentOrder.id, {
-        orderRevision: currentOrder.revision,
+      const res = await api.submitSolve(currentOrderId, {
         mode: solveMode,
         objective: solveObjective,
-        maxContainers: solveMode === 'SINGLE' ? 1 : Math.max(1, maxContainers),
+        maxContainers,
         budgetMode,
-        timeBudgetSec: budgetMode === 'TIME' ? timeBudgetSec : undefined,
+        timeBudgetMs: budgetMode === 'TIME' ? timeBudgetMs : undefined,
         maxEvaluations: budgetMode === 'EVALUATIONS' ? maxEvaluations : undefined,
-        seed: seed.trim() || undefined,
-        blockBuild,
       });
-      setActiveTaskId(resp.taskId);
+      setTaskProgress({
+        taskId: res.taskId,
+        orderId: res.orderId,
+        status: 'RUNNING',
+        progress: 0.05,
+        stage: '求解中...',
+        bestUtilization: 0,
+        bestPlacedCount: 0,
+        elapsedMs: 0,
+      });
 
-      const es = new EventSource(api.taskEventsUrl(resp.taskId));
-      esRef.current = es;
-
-      const handleUpdate = (ev: MessageEvent) => {
-        try {
-          const data = JSON.parse(ev.data) as TaskProgress;
-          setTaskProgress(data);
-        } catch {
-          // ignore
+      const handleTerminal = (status: string, solutionSetId?: number, errorMessage?: string) => {
+        sseRef.current?.close();
+        sseRef.current = null;
+        if (pollTimerRef.current !== null) {
+          window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        if (status === 'SUCCEEDED' && solutionSetId) {
+          void (async () => {
+            const [ords, sols, full] = await Promise.all([
+              api.listOrders(),
+              api.listSolutions(currentOrderId),
+              api.getSolution(solutionSetId),
+            ]);
+            setOrders(ords);
+            setSolutions(sols);
+            setCurrentSolution(full);
+            if (full.plans && full.plans.length > 0) {
+              await selectPlanById(full.plans[0].planId);
+            }
+            setBanner({
+              type: 'ok',
+              text: `求解完成：利用率 ${(full.utilization * 100).toFixed(2)}%，装入 ${full.placedCount} 件，未装 ${full.unplacedCount} 件`,
+            });
+          })();
+        } else if (status === 'FAILED') {
+          setBanner({ type: 'err', text: errorMessage || '求解失败' });
+        } else if (status === 'CANCELED') {
+          setBanner({ type: 'info', text: '求解任务已取消' });
         }
       };
-      const finish = async (ev: MessageEvent, kind: 'done' | 'canceled' | 'failed') => {
-        es.close();
-        esRef.current = null;
-        setSolving(false);
-        setActiveTaskId(null);
+
+      sseRef.current?.close();
+      const es = new EventSource(api.taskEventsUrl(res.taskId));
+      sseRef.current = es;
+      const onEvt = (ev: MessageEvent) => {
         try {
           const data = JSON.parse(ev.data) as TaskProgress;
           setTaskProgress(data);
-          if (kind === 'done' && data.setId) {
-            const freshOrders = await api.listOrders();
-            setOrders(freshOrders);
-            await loadSolutionsForOrder(currentOrder.id, data.setId);
-            showBanner('ok', `求解完成：利用率 ${(data.bestUtilization * 100).toFixed(2)}%`);
-          } else if (kind === 'canceled') {
-            showBanner('ok', '求解任务已取消');
-            if (data.setId) await loadSolutionsForOrder(currentOrder.id, data.setId);
-          } else {
-            showBanner('err', data.errorMessage || '求解失败');
+          if (data.status === 'SUCCEEDED' || data.status === 'FAILED' || data.status === 'CANCELED') {
+            handleTerminal(data.status, data.solutionSetId, data.errorMessage);
           }
         } catch {
           // ignore
         }
       };
-
-      es.addEventListener('pending', handleUpdate);
-      es.addEventListener('started', handleUpdate);
-      es.addEventListener('progress', handleUpdate);
-      es.addEventListener('best', handleUpdate);
-      es.addEventListener('done', (ev) => void finish(ev as MessageEvent, 'done'));
-      es.addEventListener('canceled', (ev) => void finish(ev as MessageEvent, 'canceled'));
-      es.addEventListener('failed', (ev) => void finish(ev as MessageEvent, 'failed'));
+      es.addEventListener('progress', onEvt);
+      es.addEventListener('done', onEvt);
       es.onerror = () => {
+        // §30.6 SSE 断开不将任务标为失败，切换为轮询恢复任务状态
         es.close();
-        esRef.current = null;
-        void api.getTask(resp.taskId).then(async (t) => {
-          setSolving(false);
-          setActiveTaskId(null);
-          if (t.status === 'SUCCEEDED' && t.resultSetId) {
-            await loadSolutionsForOrder(currentOrder.id, t.resultSetId);
-            showBanner('ok', '求解已完成');
-          }
-        });
+        sseRef.current = null;
+        setBanner({ type: 'info', text: '实时进度连接已断开，正在尝试通过任务接口恢复状态...' });
+        if (pollTimerRef.current === null) {
+          pollTimerRef.current = window.setInterval(() => {
+            void (async () => {
+              try {
+                const t = await api.getTask(res.taskId);
+                setTaskProgress({
+                  taskId: t.id,
+                  orderId: t.orderId,
+                  status: t.status,
+                  progress: t.progress,
+                  stage: t.stage || '恢复同步中...',
+                  bestUtilization: t.bestUtilization,
+                  bestPlacedCount: t.bestPlacedCount,
+                  elapsedMs: t.elapsedMs,
+                  solutionSetId: t.solutionSetId,
+                  errorMessage: t.errorMessage,
+                });
+                if (t.status === 'SUCCEEDED' || t.status === 'FAILED' || t.status === 'CANCELED') {
+                  handleTerminal(t.status, t.solutionSetId, t.errorMessage);
+                }
+              } catch {
+                // 等待下一次轮询重试
+              }
+            })();
+          }, 1500);
+        }
       };
-    } catch (e: unknown) {
-      setSolving(false);
-      setActiveTaskId(null);
-      showBanner('err', e instanceof Error ? e.message : '提交求解失败');
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '提交求解失败' });
     }
   };
 
   const handleCancelSolve = async () => {
-    if (activeTaskId == null) return;
+    if (!taskProgress) return;
     try {
-      await api.cancelTask(activeTaskId);
-      showBanner('ok', '已发送取消指令，等待当前代数安全退出...');
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '取消失败');
-    }
-  };
-
-  const handleAdopt = async (setId: number, currentlyAdopted: boolean) => {
-    if (!currentOrder) return;
-    try {
-      if (currentlyAdopted) {
-        await api.cancelAdoption(currentOrder.id);
-        showBanner('ok', '已取消采纳');
-      } else {
-        await api.adoptSolution(currentOrder.id, setId);
-        showBanner('ok', '已采纳为正式执行方案');
+      await api.cancelTask(taskProgress.taskId);
+      sseRef.current?.close();
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
       }
-      const freshOrders = await api.listOrders();
-      setOrders(freshOrders);
-      await loadSolutionsForOrder(currentOrder.id, setId);
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '操作失败');
+      setTaskProgress(null);
+      setBanner({ type: 'info', text: '已发送取消求解请求' });
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '取消失败' });
     }
   };
 
-  const handleDerive = async (setId: number) => {
-    if (!currentOrder) return;
-    try {
-      const derived = await api.deriveSolution(setId);
-      await loadSolutionsForOrder(currentOrder.id, derived.id);
-      showBanner('ok', `已派生新方案：${derived.name}`);
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '派生失败');
+  // 3D 微调模式操作
+  const toggleEditMode = () => {
+    if (!currentPlan) return;
+    if (!editMode) {
+      animRef.current?.seekToStep(totalSteps);
+      const copy = currentPlan.placements.map((p) => ({ ...p }));
+      setDraftPlacements(copy);
+      draftPlacementsRef.current = copy;
+      setDraftUndoStack([]);
+      setEditMode(true);
+      evaluateDraft(copy);
+      showToast('已进入 3D 微调模式：点击货物拖动三轴微调');
+    } else {
+      setEditMode(false);
+      setDraftPlacements(null);
+      draftPlacementsRef.current = null;
+      setDraftUndoStack([]);
+      setLiveReport(null);
+      sceneRef.current?.syncAllPlacements(currentPlan.placements, currentPlan.issues, selectedPlacement?.id ?? null);
     }
   };
 
-  const handleRevalidate = async (setId: number) => {
-    if (!currentOrder) return;
+  const mutateSelectedDraft = (mutator: (p: Placement, all: Placement[]) => Placement) => {
+    if (!editMode || !selectedPlacement || !draftPlacements) return;
+    setDraftUndoStack((prev) => [...prev.slice(-19), draftPlacements.map((x) => ({ ...x }))]);
+    const updated = mutator(selectedPlacement, draftPlacements);
+    const next = draftPlacements.map((x) => (x.id === updated.id ? updated : x));
+    setDraftPlacements(next);
+    draftPlacementsRef.current = next;
+    setSelectedPlacement(updated);
+    const rep = evaluateDraft(next);
+    sceneRef.current?.syncEditedPlacement(updated, rep?.issues, getHighlightColorForItem(updated.id, rep));
+  };
+
+  const undoDraft = () => {
+    if (draftUndoStack.length === 0) return;
+    const prev = draftUndoStack[draftUndoStack.length - 1];
+    setDraftUndoStack((s) => s.slice(0, -1));
+    setDraftPlacements(prev);
+    draftPlacementsRef.current = prev;
+    const rep = evaluateDraft(prev);
+    const curSel = selectedPlacement ? prev.find((p) => p.id === selectedPlacement.id) ?? null : null;
+    setSelectedPlacement(curSel);
+    sceneRef.current?.syncAllPlacements(
+      prev,
+      rep?.issues ?? [],
+      curSel?.id ?? null,
+      curSel ? getHighlightColorForItem(curSel.id, rep) : undefined,
+    );
+  };
+
+  const resetDraft = () => {
+    if (!currentPlan) return;
+    const copy = currentPlan.placements.map((p) => ({ ...p }));
+    setDraftPlacements(copy);
+    draftPlacementsRef.current = copy;
+    setDraftUndoStack([]);
+    const rep = evaluateDraft(copy);
+    const curSel = selectedPlacement ? copy.find((p) => p.id === selectedPlacement.id) ?? null : null;
+    setSelectedPlacement(curSel);
+    sceneRef.current?.syncAllPlacements(copy, rep?.issues ?? [], curSel?.id ?? null);
+  };
+
+  const saveDraftAsDerived = async () => {
+    if (!currentSolution || !currentPlan || !draftPlacements) return;
+    setSavingDraft(true);
     try {
-      const rep = await api.revalidateSolution(setId);
-      await loadSolutionsForOrder(currentOrder.id, setId);
-      showBanner(
-        rep.valid ? 'ok' : 'err',
-        `独立校验完成：错误 ${rep.errorCount}，警告 ${rep.warningCount}${rep.fullyVerified ? '（完全验证）' : ''}`,
-      );
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '校验失败');
+      const reordered = reorderForLoading(draftPlacements);
+      const derived = await api.deriveSolution(currentSolution.id, `手动微调 #${currentSolution.id}`, [
+        { containerNo: currentPlan.containerNo, placements: reordered },
+      ]);
+      const [sols, full] = await Promise.all([
+        currentOrderId ? api.listSolutions(currentOrderId) : Promise.resolve(solutions),
+        api.getSolution(derived.id),
+      ]);
+      setSolutions(sols);
+      setCurrentSolution(full);
+      const targetPlan = full.plans?.find((p) => p.containerNo === currentPlan.containerNo) ?? full.plans?.[0];
+      if (targetPlan) await selectPlanById(targetPlan.planId);
+      setBanner({ type: 'ok', text: `已保存为新派生方案 #${derived.id}（原方案保持不可变）` });
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '保存微调方案失败' });
+    } finally {
+      setSavingDraft(false);
     }
   };
 
-  const handleDeleteSolution = async (setId: number) => {
-    if (!currentOrder) return;
-    if (!window.confirm('确定删除该历史方案吗？')) return;
+  // 导入/采用/复检/导出
+  const handleImportSolutionJson = async (file: File) => {
+    if (!currentOrderId) return;
     try {
-      await api.deleteSolution(setId);
-      await loadSolutionsForOrder(currentOrder.id);
-      showBanner('ok', '方案已删除');
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? e.message : '删除失败');
-    }
-  };
-
-  const handleImportSolutionFile = async (file: File) => {
-    if (!currentOrder) return;
-    try {
-      const raw = JSON.parse(await file.text()) as {
-        name?: string;
-        plans?: Plan[];
-        placements?: Placement[];
-        unplaced?: UnplacedItem[];
-      };
-      let plans: Plan[] = [];
-      if (Array.isArray(raw.plans) && raw.plans.length > 0) {
-        plans = raw.plans;
-      } else if (Array.isArray(raw.placements)) {
-        plans = [{ ...(raw as unknown as Plan), containerNo: (raw as unknown as Plan).containerNo || 1 }];
-      }
-      if (plans.length === 0) {
-        showBanner('err', 'JSON 文件中未找到有效的 plans 或 placements 数据');
-        return;
-      }
-      const res = await api.importSolution(currentOrder.id, {
-        name: raw.name || `导入方案 (${file.name.replace(/\.json$/i, '')})`,
+      const parsed = JSON.parse(await file.text()) as { plans?: Plan[]; planId?: number; container?: Plan['container']; unplaced?: UnplacedItem[]; name?: string };
+      const plans: Plan[] = Array.isArray(parsed.plans) ? parsed.plans : parsed.container ? [parsed as unknown as Plan] : [];
+      if (plans.length === 0) throw new Error('JSON 文件中未找到有效的 plans 数据');
+      const res = await api.importSolution(currentOrderId, {
+        name: parsed.name || file.name.replace(/\.json$/i, ''),
         plans,
-        unplaced: raw.unplaced ?? [],
+        unplaced: parsed.unplaced || [],
       });
-      await loadSolutionsForOrder(currentOrder.id, res.solution.id);
-      showBanner(
-        res.report.valid ? 'ok' : 'err',
-        `方案已导入并通过服务端校验：错误 ${res.report.errorCount}，警告 ${res.report.warningCount}`,
-      );
-    } catch (e: unknown) {
-      showBanner('err', e instanceof Error ? `导入失败：${e.message}` : '导入 JSON 失败');
+      const [sols, full] = await Promise.all([api.listSolutions(currentOrderId), api.getSolution(res.solution.id)]);
+      setSolutions(sols);
+      setCurrentSolution(full);
+      if (full.plans?.[0]) await selectPlanById(full.plans[0].planId);
+      setBanner({
+        type: 'ok',
+        text: `已导入方案 #${res.solution.id}（后端复检：${res.report.valid ? '通过' : `发现 ${res.report.errorCount} 项错误`}）`,
+      });
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '导入 JSON 失败' });
     }
   };
 
-  const handleExportPng = () => {
-    const url = sceneRef.current?.captureDataURL();
-    if (!url || !currentPlan) return;
+  const handleAdopt = async () => {
+    if (!currentOrderId || !currentSolution) return;
+    try {
+      await api.adoptSolution(currentOrderId, currentSolution.id);
+      const [ords, sols, full] = await Promise.all([
+        api.listOrders(),
+        api.listSolutions(currentOrderId),
+        api.getSolution(currentSolution.id),
+      ]);
+      setOrders(ords);
+      setSolutions(sols);
+      setCurrentSolution(full);
+      setBanner({ type: 'ok', text: `已采用方案 #${currentSolution.id}` });
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '采用方案失败' });
+    }
+  };
+
+  const handleRevalidate = async () => {
+    if (!currentSolution) return;
+    try {
+      const rep = await api.revalidateSolution(currentSolution.id);
+      setBanner({
+        type: rep.valid ? 'ok' : 'err',
+        text: `后端权威复检完成：错误 ${rep.errorCount} 项，警告 ${rep.warningCount} 项`,
+      });
+      if (currentPlan) await selectPlanById(currentPlan.planId);
+    } catch (e) {
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '复检失败' });
+    }
+  };
+
+  const handleScreenshot = () => {
+    if (!sceneRef.current) return;
+    const url = sceneRef.current.captureDataURL();
     const a = document.createElement('a');
     a.href = url;
-    a.download = `packing-plan-${currentPlan.planId}-box${currentPlan.containerNo}.png`;
+    a.download = `container-plan-${currentPlan?.planId ?? 'view'}.png`;
     a.click();
   };
 
-  const handleExportPdf = () => {
-    if (!currentPlan) return;
-    const url = sceneRef.current?.captureDataURL();
-    exportPlanPdf(currentPlan, steps, url);
+  const handleFourViewScreenshot = () => {
+    if (!sceneRef.current) return;
+    const url = sceneRef.current.captureFourViewDataURL();
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `container-4view-${currentPlan?.planId ?? 'view'}.png`;
+    a.click();
+    showToast('已导出四视角合页截图，原始视角已恢复');
   };
 
-  const colorModes: { key: ColorMode; label: string }[] = [
-    { key: 'TYPE', label: '按货型' },
-    { key: 'LEVEL', label: '按堆叠' },
-    { key: 'WEIGHT', label: '按重量' },
-    { key: 'STEP', label: '按步骤' },
-    { key: 'GROUP', label: '按分组' },
-    { key: 'STATUS', label: '按校验状态' },
-  ];
+  const handleExportPdf = async () => {
+    if (!currentPlan) return;
+    const currentView = sceneRef.current?.captureDataURL();
+    const fourView = sceneRef.current?.captureFourViewDataURL();
+    await exportPlanPdf({
+      orderName: currentOrder?.name,
+      solution: currentSolution,
+      plan: currentPlan,
+      steps,
+      unplaced: sortedUnplaced,
+      currentViewDataUrl: currentView,
+      fourViewDataUrl: fourView,
+    });
+    showToast('已导出中文 PDF 装箱指导书');
+  };
 
-  const cameraPresets: { key: CameraPreset; label: string }[] = [
-    { key: 'ISO', label: '等轴测' },
-    { key: 'DOOR', label: '箱门正视' },
-    { key: 'TOP', label: '俯视' },
-    { key: 'SIDE', label: '侧视' },
-  ];
+  const handleExportDxf = () => {
+    if (!currentPlan) return;
+    exportPlanDxf(currentPlan, activePlacements);
+    showToast('已导出 AutoCAD DXF 图纸（含 3D 模型与 2D 三视图，单位 mm）');
+  };
 
-  const allIssues = editMode && liveReport ? liveReport.issues : currentPlan?.issues ?? [];
-  const selectedItemIssues = useMemo(
-    () => (selectedPlacement ? allIssues.filter((i) => i.itemIds.includes(selectedPlacement.id)) : []),
-    [allIssues, selectedPlacement?.id],
-  );
-  const allUnplaced = currentSolution?.unplaced ?? [];
+  const handleToggleRecordVideo = () => {
+    if (isRecording) {
+      recorderRef.current?.stop();
+      recorderRef.current = null;
+      setIsRecording(false);
+      return;
+    }
+    if (!sceneRef.current || !currentPlan) return;
+    const res = startCanvasVideoRecording({
+      sourceCanvas: sceneRef.current.getCanvas(),
+      filename: `container-loading-${currentPlan.planId}-box${currentPlan.containerNo}.webm`,
+      getOverlayText: () => {
+        const st = useAppStore.getState();
+        const stepNum = st.activeStep ?? st.completedStep;
+        return `第 ${stepNum} / ${st.totalSteps} 步 · 已到位 ${st.arrivedCount} 件 · ${currentPlan.container.name} 第 ${currentPlan.containerNo} 箱`;
+      },
+      onStop: (err) => {
+        setIsRecording(false);
+        recorderRef.current = null;
+        if (err) setBanner({ type: 'err', text: err });
+        else showToast('装载动画视频已保存为 WebM 文件');
+      },
+    });
+    if ('error' in res) {
+      setBanner({ type: 'err', text: res.error });
+      return;
+    }
+    recorderRef.current = res;
+    setIsRecording(true);
+    showToast('正在录制 3D 装载动画（含底部步骤字幕）...');
+  };
+
+  const toggleFullscreen = () => {
+    const el = sceneHostRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) void el.requestFullscreen?.();
+    else void document.exitFullscreen?.();
+  };
+
+  // 计算数据：当前展示的 placements、步骤列表、实时到位统计、货物汇总卡片
+  const activePlacements = editMode && draftPlacements ? draftPlacements : currentPlan?.placements ?? [];
+  const activeIssues = editMode && liveReport ? liveReport.issues : currentPlan?.issues ?? [];
+
+  const steps = useMemo(() => {
+    if (!currentPlan) return [];
+    return formatStepsLocal(currentPlan.container, activePlacements);
+  }, [currentPlan, activePlacements]);
+
+  const displayStepNum = activeStep ?? (completedStep > 0 ? completedStep : 1);
+  const currentStepInfo = steps.find((s) => s.step === displayStepNum) ?? null;
+
+  // §23.4 实时增量统计（仅统计已到位件数）
+  const liveStats = useMemo(() => {
+    if (!currentPlan) return null;
+    const sorted = activePlacements.slice().sort((a, b) => a.seq - b.seq);
+    const count = editMode ? sorted.length : Math.min(arrivedCount, sorted.length);
+    const arrived = sorted.slice(0, count);
+    const cVol = currentPlan.container.lengthMm * currentPlan.container.widthMm * currentPlan.container.heightMm;
+    let vol = 0;
+    let weight = 0;
+    let unknownWeight = 0;
+    let wx = 0, wy = 0, wz = 0;
+    for (const p of arrived) {
+      vol += p.l * p.w * p.h;
+      if (p.weightKg == null) {
+        unknownWeight++;
+      } else {
+        weight += p.weightKg;
+        wx += p.weightKg * (p.x + p.l / 2);
+        wy += p.weightKg * (p.y + p.w / 2);
+        wz += p.weightKg * (p.z + p.h / 2);
+      }
+    }
+    const cog = weight > 0 && unknownWeight === 0 ? { x: wx / weight, y: wy / weight, z: wz / weight } : null;
+    return {
+      placedCount: count,
+      totalInBox: sorted.length,
+      utilization: cVol > 0 ? vol / cVol : 0,
+      totalWeightKg: weight,
+      unknownWeightCount: unknownWeight,
+      weightUtilization: currentPlan.container.maxWeightKg > 0 ? weight / currentPlan.container.maxWeightKg : 0,
+      cog,
+    };
+  }, [currentPlan, activePlacements, arrivedCount, editMode]);
+
+  // 实时同步重心球位置
+  useEffect(() => {
+    if (liveStats) {
+      sceneRef.current?.updateCog(liveStats.cog);
+    }
+  }, [liveStats?.cog?.x, liveStats?.cog?.y, liveStats?.cog?.z]);
+
+  // 左侧货物分组卡片数据
+  const cargoCards = useMemo(() => {
+    const placedByCode = new Map<string, number>();
+    for (const p of activePlacements) {
+      placedByCode.set(p.itemCode, (placedByCode.get(p.itemCode) ?? 0) + 1);
+    }
+    const items = orderDetail?.items ?? [];
+    const q = cargoSearch.trim().toLowerCase();
+    return items
+      .filter((it) => !q || it.code.toLowerCase().includes(q) || it.name.toLowerCase().includes(q))
+      .map((it) => ({
+        ...it,
+        placedInCurrentBox: placedByCode.get(it.code) ?? 0,
+        color: getItemColorHex(it.code),
+      }));
+  }, [orderDetail, activePlacements, cargoSearch]);
+
+  // 多选汇总数据（§15.3）
+  const multiSelectSummary = useMemo(() => {
+    if (selectedIds.length <= 1) return null;
+    const set = new Set(selectedIds);
+    const items = activePlacements.filter((p) => set.has(p.id));
+    let volMm3 = 0;
+    let weightKg = 0;
+    let hasUnknown = false;
+    let minStep = Infinity;
+    let maxStep = 0;
+    for (const p of items) {
+      volMm3 += p.l * p.w * p.h;
+      if (p.weightKg == null) hasUnknown = true;
+      else weightKg += p.weightKg;
+      minStep = Math.min(minStep, p.step);
+      maxStep = Math.max(maxStep, p.step);
+    }
+    return {
+      count: items.length,
+      volumeM3: volMm3 / 1e9,
+      weightKg: hasUnknown ? null : weightKg,
+      stepRange: items.length ? `${minStep} ~ ${maxStep}` : '-',
+    };
+  }, [selectedIds, activePlacements]);
+
+  // §16.3 按真实底面 Z 坐标构建分层列表
+  const zLayers = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const p of activePlacements) {
+      map.set(p.z, (map.get(p.z) ?? 0) + 1);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([z, count], idx) => ({ index: idx + 1, z, count }));
+  }, [activePlacements]);
+
+  // 未装清单：MUST 置顶（§23.7）
+  const sortedUnplaced = useMemo(() => {
+    return (currentSolution?.unplaced ?? []).slice().sort((a, b) => {
+      if (a.priority === 'MUST' && b.priority !== 'MUST') return -1;
+      if (b.priority === 'MUST' && a.priority !== 'MUST') return 1;
+      return b.quantity - a.quantity;
+    });
+  }, [currentSolution]);
+
+  const currentOrder = orders.find((o) => o.id === currentOrderId) ?? null;
+  const isHistoricalSolution =
+    currentOrder && currentSolution && currentSolution.orderRevision !== currentOrder.revision;
+  const isSolving = taskProgress?.status === 'RUNNING' || taskProgress?.status === 'PENDING';
 
   return (
-    <div className="h-full flex overflow-hidden">
-      {/* 左侧：订单选择 + 求解参数 + 历史方案 */}
-      <aside className="w-80 border-r border-slate-200 bg-white flex flex-col shrink-0 overflow-hidden">
-        <div className="p-3 border-b border-slate-200 space-y-2.5">
-          <label className="block text-xs">
-            <span className="text-slate-500 font-medium">当前订单</span>
-            <select
-              value={currentOrderId ?? ''}
-              onChange={(e) => setCurrentOrderId(Number(e.target.value) || null)}
-              className="mt-1 w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white text-sm font-medium"
-            >
-              {orders.map((o) => (
-                <option key={o.id} value={o.id}>
-                  #{o.id} {o.name} (rev.{o.revision})
-                </option>
-              ))}
-            </select>
-          </label>
-
-          {currentOrder && (
-            <div className="text-[11px] text-slate-500 flex items-center justify-between">
-              <span>{currentOrder.containerName}</span>
-              <span>
-                {currentOrder.itemTypeCount ?? 0} 种 / {currentOrder.totalQuantity ?? 0} 件
-              </span>
-            </div>
-          )}
-
-          {/* 求解参数 */}
-          <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
-            <div className="grid grid-cols-2 gap-2">
-              <label>
-                <span className="text-slate-500">预算模式</span>
-                <select
-                  value={budgetMode}
-                  onChange={(e) => setBudgetMode(e.target.value as BudgetMode)}
-                  className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white"
-                >
-                  <option value="TIME">按时间 (TIME)</option>
-                  <option value="EVALUATIONS">按评估次数 (确定性)</option>
-                </select>
-              </label>
-              {budgetMode === 'TIME' ? (
-                <label>
-                  <span className="text-slate-500">时间预算 (秒)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={120}
-                    value={timeBudgetSec}
-                    onChange={(e) => setTimeBudgetSec(Math.max(1, Number(e.target.value) || 3))}
-                    className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white"
-                  />
-                </label>
-              ) : (
-                <label>
-                  <span className="text-slate-500">最大评估次数</span>
-                  <input
-                    type="number"
-                    min={100}
-                    max={50000}
-                    step={100}
-                    value={maxEvaluations}
-                    onChange={(e) => setMaxEvaluations(Math.max(100, Number(e.target.value) || 800))}
-                    className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white"
-                  />
-                </label>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <label>
-                <span className="text-slate-500">模式</span>
-                <select
-                  value={solveMode}
-                  onChange={(e) => setSolveMode(e.target.value as SolveMode)}
-                  className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white"
-                >
-                  <option value="SINGLE">单箱 (SINGLE)</option>
-                  <option value="MULTI">多箱 (MULTI)</option>
-                </select>
-              </label>
-              <label>
-                <span className="text-slate-500">优化目标</span>
-                <select
-                  value={solveObjective}
-                  onChange={(e) => setSolveObjective(e.target.value as SolveObjective)}
-                  className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white"
-                >
-                  <option value="VOLUME">最大体积</option>
-                  <option value="VALUE">最高货值</option>
-                </select>
-              </label>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 items-end">
-              <label>
-                <span className="text-slate-500">随机种子 (可选)</span>
-                <input
-                  value={seed}
-                  onChange={(e) => setSeed(e.target.value)}
-                  placeholder="留空自动生成"
-                  className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono"
-                />
-              </label>
-              <label className="flex items-center gap-1.5 pb-1 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={blockBuild}
-                  onChange={(e) => setBlockBuild(e.target.checked)}
-                />
-                <span className="text-slate-700">启用整块成组</span>
-              </label>
-            </div>
-
-            {solveMode === 'MULTI' && (
-              <label className="block">
-                <span className="text-slate-500">最大可用箱数</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={maxContainers}
-                  onChange={(e) => setMaxContainers(Math.max(1, Number(e.target.value) || 2))}
-                  className="mt-0.5 w-full px-2 py-1 rounded border border-slate-300 bg-white"
-                />
-              </label>
-            )}
-
-            <div className="flex gap-2 pt-1">
-              {!solving ? (
-                <button
-                  onClick={() => void handleSubmitSolve()}
-                  disabled={!currentOrder}
-                  className="flex-1 py-1.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5" /> 开始智能求解
-                </button>
-              ) : (
-                <button
-                  onClick={() => void handleCancelSolve()}
-                  className="flex-1 py-1.5 rounded bg-red-600 hover:bg-red-700 text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Square className="w-3.5 h-3.5" /> 取消求解
-                </button>
-              )}
-            </div>
-
-            {/* 实时 SSE 求解进度 */}
-            {taskProgress && (solving || taskProgress.status === 'RUNNING') && (
-              <div className="p-2 rounded bg-blue-50 border border-blue-200 text-[11px] text-blue-900 space-y-1">
-                <div className="flex justify-between font-medium">
-                  <span>第 {taskProgress.generation} 代 · 评估 {taskProgress.evaluations} 次</span>
-                  <span>{(taskProgress.elapsedMs / 1000).toFixed(1)}s</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>当前最优利用率：{(taskProgress.bestUtilization * 100).toFixed(2)}%</span>
-                  <span>已装 {taskProgress.placedCount} 件</span>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* 历史方案列表 */}
-        <div className="px-3 py-2 border-b border-slate-100 flex items-center justify-between text-xs text-slate-600 font-medium">
-          <span>历史方案 ({solutions.length})</span>
-          {currentOrderId && (
-            <div className="flex items-center gap-1">
-              <label
-                className="px-2 py-0.5 rounded border border-slate-200 hover:bg-slate-100 text-[11px] font-normal flex items-center gap-1 cursor-pointer"
-                title="导入外部 JSON 方案并执行独立校验"
-              >
-                <Upload className="w-3 h-3" /> 导入
-                <input
-                  type="file"
-                  accept=".json,application/json"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) void handleImportSolutionFile(f);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
-              <button
-                onClick={() => void loadSolutionsForOrder(currentOrderId)}
-                className="p-1 rounded hover:bg-slate-100 cursor-pointer"
-                title="刷新方案列表"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-        </div>
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-          {solutions.map((ss) => {
-            const active = currentSolution?.id === ss.id;
-            return (
-              <div
-                key={ss.id}
-                onClick={() => void selectSolutionSet(ss.id)}
-                className={`p-3 cursor-pointer transition ${
-                  active ? 'bg-blue-50/80 border-l-2 border-l-blue-600' : 'hover:bg-slate-50'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-1">
-                  <div className="text-xs font-semibold text-slate-900 truncate">{ss.name}</div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {ss.source === 'MANUAL' && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-medium">
-                        微调
-                      </span>
-                    )}
-                    {ss.adopted && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium">
-                        已采纳
-                      </span>
-                    )}
-                    {ss.outdated && (
-                      <span
-                        title="订单在求解后已被修改 (W06)"
-                        className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium"
-                      >
-                        已过期
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-600">
-                  <span className="font-mono font-semibold text-blue-700">
-                    {(ss.totalUtilization * 100).toFixed(2)}%
-                  </span>
-                  <span>
-                    {ss.containerCount} 箱 · 装 {ss.totalPlaced} / 剩 {ss.totalUnplaced}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
-                  <span>
-                    rev.{ss.orderRevision} · {ss.fullyVerified ? '完全验证' : `警告 ${ss.warningCount}`}
-                  </span>
-                  <span>{ss.errorCount > 0 ? `错误 ${ss.errorCount}` : '0 错误'}</span>
-                </div>
-                <div
-                  className="mt-2 flex items-center gap-1 text-[11px]"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <button
-                    onClick={() => void handleAdopt(ss.id, ss.adopted)}
-                    className={`px-2 py-0.5 rounded border flex items-center gap-0.5 cursor-pointer ${
-                      ss.adopted
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                        : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <Star className="w-3 h-3" /> {ss.adopted ? '取消采纳' : '采纳'}
-                  </button>
-                  <button
-                    onClick={() => void handleDerive(ss.id)}
-                    title="基于当前方案派生新版本"
-                    className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-slate-600 cursor-pointer"
-                  >
-                    <GitBranch className="w-3 h-3" />
-                  </button>
-                  <button
-                    onClick={() => void handleRevalidate(ss.id)}
-                    title="运行独立校验器重检"
-                    className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-slate-600 cursor-pointer"
-                  >
-                    <ShieldCheck className="w-3 h-3" />
-                  </button>
-                  <a
-                    href={api.exportSolutionUrl(ss.id)}
-                    title="导出整组方案 JSON"
-                    className="p-1 rounded border border-slate-200 hover:bg-slate-100 text-slate-600"
-                  >
-                    <Download className="w-3 h-3" />
-                  </a>
-                  <button
-                    onClick={() => void handleDeleteSolution(ss.id)}
-                    title="删除方案"
-                    className="p-1 rounded border border-slate-200 hover:bg-red-50 text-red-600 ml-auto cursor-pointer"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-          {solutions.length === 0 && (
-            <div className="p-6 text-center text-xs text-slate-400">
-              当前订单暂无方案，点击上方「开始智能求解」
-            </div>
-          )}
-        </div>
-      </aside>
-
-      {/* 中间：3D 工作台视口 + 顶部工具栏 + 底部回放条 */}
-      <section className="flex-1 flex flex-col min-w-0 bg-slate-100 relative">
-        {banner && (
-          <div
-            className={`px-4 py-1.5 text-xs font-medium flex items-center gap-2 shrink-0 ${
-              banner.type === 'ok' ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
-            }`}
-          >
-            {banner.type === 'ok' ? <CheckCircle2 className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
-            {banner.text}
-          </div>
-        )}
-
-        {/* 顶部 3D 工具栏 */}
-        <div className="px-3 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-          {/* 多箱切换 Tabs */}
-          <div className="flex items-center gap-1">
-            {(currentSolution?.plans ?? []).map((p) => {
-              const active = currentPlan?.planId === p.planId;
-              return (
-                <button
-                  key={p.planId}
-                  onClick={() => void selectPlanById(p.planId)}
-                  className={`px-2.5 py-1 rounded font-medium cursor-pointer ${
-                    active ? 'bg-blue-600 text-white' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                  }`}
-                >
-                  箱 #{p.containerNo} ({(p.summary.utilization * 100).toFixed(1)}%)
-                </button>
-              );
-            })}
-            {!currentPlan && <span className="text-slate-400">未加载装箱方案</span>}
-          </div>
-
-          {/* 3D 微调 / 视角 / 配色 / 幽灵 / 剖切 / 导出 */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {currentPlan && (
-              <button
-                onClick={() => (editMode ? exitEditMode() : enterEditMode())}
-                className={`px-2.5 py-1 rounded border font-medium flex items-center gap-1 cursor-pointer ${
-                  editMode
-                    ? 'border-indigo-600 bg-indigo-600 text-white shadow-xs'
-                    : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-700'
-                }`}
-                title="在 3D 视口内拖拽单件货物并实时校验碰撞与支撑"
-              >
-                <Move className="w-3.5 h-3.5" /> {editMode ? '退出 3D 微调' : '3D 微调'}
-              </button>
-            )}
-
-            <div className="flex items-center rounded border border-slate-200 overflow-hidden">
-              {cameraPresets.map((cp) => (
-                <button
-                  key={cp.key}
-                  onClick={() => sceneRef.current?.setCameraPreset(cp.key)}
-                  className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-700 border-r last:border-r-0 border-slate-200 cursor-pointer"
-                >
-                  {cp.label}
-                </button>
-              ))}
-            </div>
-
-            <select
-              value={colorMode}
-              onChange={(e) => setColorMode(e.target.value as ColorMode)}
-              className="px-2 py-1 rounded border border-slate-200 bg-white text-slate-700"
-            >
-              {colorModes.map((cm) => (
-                <option key={cm.key} value={cm.key}>
-                  {cm.label}
-                </option>
-              ))}
-            </select>
-
-            <button
-              onClick={() => setGhostMode(!ghostMode)}
-              className={`px-2 py-1 rounded border flex items-center gap-1 cursor-pointer ${
-                ghostMode
-                  ? 'border-blue-300 bg-blue-50 text-blue-700'
-                  : 'border-slate-200 bg-white text-slate-600'
-              }`}
-              title="半透明显示尚未装入的货物轮廓"
-            >
-              <Eye className="w-3.5 h-3.5" /> 幽灵
-            </button>
-
-            <button
-              onClick={() => setShowClip(!showClip)}
-              className={`px-2 py-1 rounded border flex items-center gap-1 cursor-pointer ${
-                showClip
-                  ? 'border-blue-300 bg-blue-50 text-blue-700'
-                  : 'border-slate-200 bg-white text-slate-600'
-              }`}
-              title="X/Y/Z 剖切平面"
-            >
-              <Scissors className="w-3.5 h-3.5" /> 剖切
-            </button>
-
-            {currentPlan && (
-              <div className="flex items-center gap-1 pl-1 border-l border-slate-200">
-                <a
-                  href={api.exportPlanUrl(currentPlan.planId, 'json')}
-                  className="p-1.5 rounded hover:bg-slate-100 text-slate-600"
-                  title="导出 JSON"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                </a>
-                <a
-                  href={api.exportPlanUrl(currentPlan.planId, 'csv')}
-                  className="p-1.5 rounded hover:bg-slate-100 text-slate-600"
-                  title="导出 CSV"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5" />
-                </a>
-                <button
-                  onClick={handleExportPdf}
-                  className="p-1.5 rounded hover:bg-slate-100 text-slate-600 cursor-pointer"
-                  title="导出 PDF 指导单"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={handleExportPng}
-                  className="p-1.5 rounded hover:bg-slate-100 text-slate-600 cursor-pointer"
-                  title="导出 3D 高清截图 (PNG)"
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* 3D Canvas 容器 */}
-        <div className="flex-1 relative min-h-0">
-          <div ref={canvasHostRef} className="w-full h-full" />
-
-          {/* 左上角统计浮层 */}
-          {currentPlan && currentStat && (
-            <div className="absolute top-3 left-3 bg-white/90 backdrop-blur border border-slate-200 rounded-lg px-3 py-2 text-xs shadow-sm pointer-events-none space-y-0.5">
-              <div className="font-semibold text-slate-800">
-                {currentPlan.container.name} · 箱 #{currentPlan.containerNo}
-              </div>
-              <div className="text-slate-600 flex gap-3">
-                <span>
-                  利用率：<strong className="text-blue-700">{(currentStat.utilization * 100).toFixed(2)}%</strong>
-                </span>
-                <span>
-                  已装：<strong>{currentStat.placedCount}</strong> / {activePlacements.length} 件
-                </span>
-                <span>
-                  累计重：<strong>{currentStat.totalWeightKg.toFixed(1)} kg</strong>
-                  {currentStat.hasUnknownWeight ? '*' : ''}
-                </span>
-              </div>
-              {currentPlan.summary.cog && (
-                <div className="text-[11px] text-slate-500">
-                  整箱重心：X {currentPlan.summary.cog.x} / Y {currentPlan.summary.cog.y} / Z {currentPlan.summary.cog.z} mm
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 右上角 3D 微调实时碰撞/支撑校验浮层 HUD */}
-          {editMode && currentPlan && (
-            <div className="absolute top-3 right-3 bg-white/95 backdrop-blur border border-indigo-300 rounded-lg p-3 w-80 shadow-md text-xs space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="font-semibold text-indigo-900 flex items-center gap-1.5">
-                  <Move className="w-3.5 h-3.5 text-indigo-600" />
-                  3D 微调模式 {dirtyCount > 0 && <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100">已改 {dirtyCount} 件</span>}
-                </div>
-                <button
-                  onClick={exitEditMode}
-                  className="p-0.5 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-700 cursor-pointer"
-                  title="退出微调"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {/* 实时校验状态条 */}
-              {liveReport && (
-                <div
-                  className={`px-2.5 py-1.5 rounded border flex items-center justify-between font-medium ${
-                    liveReport.errorCount === 0
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                      : 'bg-red-50 border-red-200 text-red-800'
-                  }`}
-                >
-                  <span className="flex items-center gap-1">
-                    {liveReport.errorCount === 0 ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <ShieldAlert className="w-3.5 h-3.5 text-red-600" />
-                    )}
-                    {liveReport.errorCount === 0
-                      ? '实时碰撞与支撑校验通过'
-                      : `检测到 ${liveReport.errorCount} 项冲突/支撑违规`}
-                  </span>
-                  {liveReport.warningCount > 0 && (
-                    <span className="text-[10px] text-amber-700">警告 {liveReport.warningCount}</span>
-                  )}
-                </div>
-              )}
-
-              {/* 当前选中件的实时违规提示 */}
-              {selectedPlacement && selectedItemIssues.length > 0 && (
-                <div className="space-y-1 max-h-24 overflow-y-auto">
-                  {selectedItemIssues.slice(0, 4).map((iss, i) => (
-                    <div
-                      key={i}
-                      className={`px-2 py-1 rounded text-[11px] ${
-                        iss.level === 'ERROR' ? 'bg-red-50 text-red-800' : 'bg-amber-50 text-amber-800'
-                      }`}
-                    >
-                      <span className="font-mono font-semibold">[{iss.code}]</span> {iss.message}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* 吸附步长与快捷操作 */}
-              <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100">
-                <label className="flex items-center gap-1 text-[11px] text-slate-600">
-                  <span>网格吸附</span>
-                  <select
-                    value={snapMm}
-                    onChange={(e) => setSnapMm(Number(e.target.value))}
-                    className="px-1.5 py-0.5 rounded border border-slate-300 bg-white font-mono"
-                  >
-                    <option value={1}>1mm</option>
-                    <option value={10}>10mm</option>
-                    <option value={50}>50mm</option>
-                    <option value={100}>100mm</option>
-                  </select>
-                </label>
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={handleUndoEdit}
-                    disabled={editHistory.length === 0}
-                    className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100 disabled:opacity-40 text-slate-700 flex items-center gap-1 cursor-pointer"
-                    title="撤销上一步 (Ctrl+Z)"
-                  >
-                    <Undo2 className="w-3 h-3" /> 撤销
-                  </button>
-                  <button
-                    onClick={handleResetEdit}
-                    disabled={dirtyCount === 0}
-                    className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100 disabled:opacity-40 text-slate-700 flex items-center gap-1 cursor-pointer"
-                    title="还原为原方案坐标"
-                  >
-                    <RotateCcw className="w-3 h-3" /> 重置
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {colorMode !== 'STATUS' && (
-                  <button
-                    onClick={() => setColorMode('STATUS')}
-                    className="px-2 py-1.5 rounded border border-slate-300 hover:bg-slate-50 text-slate-700 text-[11px] cursor-pointer"
-                    title="切换到校验状态着色，高亮全部碰撞与受影响货物"
-                  >
-                    高亮冲突件
-                  </button>
-                )}
-                <button
-                  onClick={() => void handleSaveManualEdit()}
-                  disabled={savingEdit || dirtyCount === 0}
-                  className="flex-1 py-1.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" /> {savingEdit ? '保存校验中...' : '保存为微调方案'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* 右下角剖切控制面板 */}
-          {showClip && (
-            <div className="absolute bottom-3 right-3 bg-white/95 backdrop-blur border border-slate-200 rounded-lg p-3 w-56 shadow text-xs space-y-2">
-              <div className="flex items-center justify-between font-medium text-slate-700">
-                <span>三维剖切平面</span>
-                <button
-                  onClick={() => {
-                    setClip('x', 1);
-                    setClip('y', 1);
-                    setClip('z', 1);
-                  }}
-                  className="text-blue-600 hover:underline cursor-pointer"
-                >
-                  重置
-                </button>
-              </div>
-              <label className="block">
-                <span className="text-slate-500">X 纵深 ({Math.round(clipX * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0.05}
-                  max={1}
-                  step={0.01}
-                  value={clipX}
-                  onChange={(e) => setClip('x', Number(e.target.value))}
-                  className="w-full"
-                />
-              </label>
-              <label className="block">
-                <span className="text-slate-500">Y 宽度 ({Math.round(clipY * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0.05}
-                  max={1}
-                  step={0.01}
-                  value={clipY}
-                  onChange={(e) => setClip('y', Number(e.target.value))}
-                  className="w-full"
-                />
-              </label>
-              <label className="block">
-                <span className="text-slate-500">Z 高度 ({Math.round(clipZ * 100)}%)</span>
-                <input
-                  type="range"
-                  min={0.05}
-                  max={1}
-                  step={0.01}
-                  value={clipZ}
-                  onChange={(e) => setClip('z', Number(e.target.value))}
-                  className="w-full"
-                />
-              </label>
-            </div>
-          )}
-        </div>
-
-        {/* 底部播放控制条 */}
-        <div className="px-4 py-2.5 bg-white border-t border-slate-200 flex items-center gap-3 text-xs shrink-0">
-          <div className="flex items-center gap-1">
-            <button
-              disabled={editMode}
-              onClick={() => animRef.current?.seekToStep(0)}
-              className="p-1.5 rounded hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
-              title="回到起点 (Home)"
-            >
-              <SkipBack className="w-4 h-4" />
-            </button>
-            <button
-              disabled={editMode}
-              onClick={() => animRef.current?.prevStep()}
-              className="p-1.5 rounded hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
-              title="上一步 (←)"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <button
-              disabled={editMode}
-              onClick={() => animRef.current?.togglePlayPause()}
-              className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white font-medium flex items-center gap-1 cursor-pointer"
-              title="播放 / 暂停 (Space)"
-            >
-              {playbackMode === 'PLAYING' ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              {playbackMode === 'PLAYING' ? '暂停' : '播放'}
-            </button>
-            <button
-              disabled={editMode}
-              onClick={() => animRef.current?.nextStep()}
-              className="p-1.5 rounded hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
-              title="下一步 (→)"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-            <button
-              disabled={editMode}
-              onClick={() => animRef.current?.seekToStep(totalSteps)}
-              className="p-1.5 rounded hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
-              title="跳至完成 (End)"
-            >
-              <SkipForward className="w-4 h-4" />
-            </button>
-          </div>
-
-          <input
-            type="range"
-            disabled={editMode}
-            min={0}
-            max={Math.max(0, totalSteps)}
-            value={completedStep}
-            onChange={(e) => animRef.current?.seekToStep(Number(e.target.value))}
-            className="flex-1"
-          />
-
-          <span className="font-mono text-slate-700 w-20 text-right">
-            步 {displayStepNum}/{totalSteps}
-          </span>
-
+    <div className="h-full flex flex-col overflow-hidden bg-[var(--color-page-bg)]">
+      {/* §6.3 顶部订单与求解工具栏 (48px) */}
+      <div className="h-[var(--toolbar-height)] px-3 border-b ind-border ind-panel flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-2 shrink-0">
           <select
-            disabled={editMode}
-            value={speed}
-            onChange={(e) => setSpeed(Number(e.target.value))}
-            className="px-2 py-1 rounded border border-slate-200 bg-white disabled:opacity-40"
+            value={currentOrderId ?? ''}
+            onChange={(e) => setCurrentOrderId(e.target.value ? Number(e.target.value) : null)}
+            className="h-8 px-2.5 rounded border ind-border ind-subtle text-xs font-medium max-w-[200px]"
           >
-            <option value={0.5}>0.5x</option>
-            <option value={1}>1x</option>
-            <option value={2}>2x</option>
-            <option value={4}>4x</option>
+            {orders.length === 0 && <option value="">请先创建订单</option>}
+            {orders.map((o) => (
+              <option key={o.id} value={o.id}>
+                #{o.id} {o.name} (V{o.revision})
+              </option>
+            ))}
           </select>
 
-          <label className="flex items-center gap-1 text-slate-600 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              disabled={editMode}
-              checked={animationEnabled}
-              onChange={(e) => setAnimationEnabled(e.target.checked)}
-            />
-            动画
-          </label>
-        </div>
-      </section>
-
-      {/* 右侧：步骤指导 / 选中货物与精调面板 / 校验与未装载 */}
-      <aside className="w-80 border-l border-slate-200 bg-white flex flex-col shrink-0 overflow-hidden">
-        <div className="flex border-b border-slate-200 text-xs font-medium shrink-0">
-          <button
-            onClick={() => setRightTab('step')}
-            className={`flex-1 py-2.5 text-center cursor-pointer ${
-              rightTab === 'step' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-slate-500'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5 inline mr-1" />
-            步骤指导
-          </button>
-          <button
-            onClick={() => setRightTab('issues')}
-            className={`flex-1 py-2.5 text-center cursor-pointer ${
-              rightTab === 'issues' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-slate-500'
-            }`}
-          >
-            <ShieldAlert className="w-3.5 h-3.5 inline mr-1" />
-            校验 ({allIssues.length})
-          </button>
-          <button
-            onClick={() => setRightTab('unplaced')}
-            className={`flex-1 py-2.5 text-center cursor-pointer ${
-              rightTab === 'unplaced' ? 'text-blue-600 border-b-2 border-blue-600' : 'text-slate-500'
-            }`}
-          >
-            未装 ({allUnplaced.length})
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
-          {rightTab === 'step' && (
-            <>
-              {/* 选中货物详情 + 3D 精调控件 */}
-              {selectedPlacement && (
-                <div
-                  className={`p-3 rounded-lg border space-y-2 ${
-                    editMode ? 'bg-indigo-50/60 border-indigo-200' : 'bg-slate-50 border-slate-200'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900">选中货物：{selectedPlacement.id}</span>
-                    <button
-                      onClick={() => {
-                        setSelectedPlacement(null);
-                        sceneRef.current?.setSelected(null);
-                      }}
-                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                    >
-                      取消
-                    </button>
-                  </div>
-
-                  {editMode ? (
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-                        <label>
-                          <span className="text-slate-500">X 纵深(mm)</span>
-                          <input
-                            type="number"
-                            step={snapMm}
-                            value={selectedPlacement.x}
-                            onChange={(e) =>
-                              applyManualItemEdit({
-                                ...selectedPlacement,
-                                x: Math.round(Number(e.target.value) || 0),
-                              })
-                            }
-                            className="mt-0.5 w-full px-1.5 py-1 rounded border border-slate-300 bg-white font-mono"
-                          />
-                        </label>
-                        <label>
-                          <span className="text-slate-500">Y 左右(mm)</span>
-                          <input
-                            type="number"
-                            step={snapMm}
-                            value={selectedPlacement.y}
-                            onChange={(e) =>
-                              applyManualItemEdit({
-                                ...selectedPlacement,
-                                y: Math.round(Number(e.target.value) || 0),
-                              })
-                            }
-                            className="mt-0.5 w-full px-1.5 py-1 rounded border border-slate-300 bg-white font-mono"
-                          />
-                        </label>
-                        <label>
-                          <span className="text-slate-500">Z 高度(mm)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            step={snapMm}
-                            value={selectedPlacement.z}
-                            onChange={(e) =>
-                              applyManualItemEdit({
-                                ...selectedPlacement,
-                                z: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                              })
-                            }
-                            className="mt-0.5 w-full px-1.5 py-1 rounded border border-slate-300 bg-white font-mono"
-                          />
-                        </label>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <label className="flex-1 text-[11px]">
-                          <span className="text-slate-500">摆放姿态</span>
-                          <select
-                            value={selectedPlacement.orient}
-                            onChange={(e) =>
-                              applyManualItemEdit(
-                                rotatePlacementOrient(
-                                  selectedPlacement,
-                                  e.target.value as Orientation,
-                                  currentPlan?.items,
-                                ),
-                              )
-                            }
-                            className="mt-0.5 w-full px-1.5 py-1 rounded border border-slate-300 bg-white font-mono"
-                          >
-                            {ALL_ORIENTATIONS.map((o) => (
-                              <option key={o} value={o}>
-                                {o}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <button
-                          onClick={handleDropSelected}
-                          className="mt-4 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                          title="自动下落贴合至箱底或下方最高支撑面"
-                        >
-                          <ArrowDownToLine className="w-3.5 h-3.5" /> 一键落地
-                        </button>
-                      </div>
-
-                      <div className="text-[11px] text-slate-600 flex justify-between">
-                        <span>尺寸：{selectedPlacement.l}×{selectedPlacement.w}×{selectedPlacement.h} mm</span>
-                        <span>标签：{selectedPlacement.levelTag}</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-1 text-[11px] text-slate-600">
-                      <span>坐标 (mm)：({selectedPlacement.x}, {selectedPlacement.y}, {selectedPlacement.z})</span>
-                      <span>尺寸 (mm)：{selectedPlacement.l}×{selectedPlacement.w}×{selectedPlacement.h}</span>
-                      <span>姿态：{selectedPlacement.orient}</span>
-                      <span>标签：{selectedPlacement.levelTag} / {selectedPlacement.priority}</span>
-                      <span>单重：{selectedPlacement.weightKg == null ? '未知' : `${selectedPlacement.weightKg} kg`}</span>
-                      <span>承压：{selectedPlacement.maxLoadKg == null ? '不限' : `${selectedPlacement.maxLoadKg} kg`}</span>
-                      <span>序号 / 步骤：#{selectedPlacement.seq} / 步 {selectedPlacement.step}</span>
-                      <span>分组：{selectedPlacement.groupCode || '-'}</span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {activeStepInfo ? (
-                <div className="p-3 rounded-lg bg-blue-50/70 border border-blue-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-blue-900">
-                      第 {activeStepInfo.step} / {activeStepInfo.totalSteps} 步
-                    </span>
-                    <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-blue-100 text-blue-800">
-                      {activeStepInfo.itemCode} × {activeStepInfo.quantity}
-                    </span>
-                  </div>
-                  <p className="text-slate-700 leading-relaxed">{activeStepInfo.description}</p>
-                  <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-600 pt-1 border-t border-blue-200/70">
-                    <span>距箱门：{activeStepInfo.distanceDoorMm} mm</span>
-                    <span>距地面：{activeStepInfo.distanceFloorMm} mm</span>
-                    <span>距左侧：{activeStepInfo.distanceLeftMm} mm</span>
-                    <span>距右侧：{activeStepInfo.distanceRightMm} mm</span>
-                  </div>
-                  {activeStepInfo.warnings.length > 0 && (
-                    <div className="pt-1 space-y-1">
-                      {activeStepInfo.warnings.map((w, i) => (
-                        <div key={i} className="text-[11px] text-amber-800 bg-amber-50 px-2 py-1 rounded">
-                          ⚠ {w}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="text-slate-400 text-center py-6">暂无步骤指导</div>
-              )}
-
-              {/* 全部步骤快速跳转列表 */}
-              {steps.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-slate-500">全部装载步骤（点击跳转）</div>
-                  <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded">
-                    {steps.map((st) => (
-                      <button
-                        key={st.step}
-                        disabled={editMode}
-                        onClick={() => animRef.current?.seekToStep(st.step)}
-                        className={`w-full text-left px-2.5 py-1.5 flex items-center justify-between hover:bg-slate-50 disabled:opacity-50 cursor-pointer ${
-                          displayStepNum === st.step ? 'bg-blue-50 text-blue-800 font-medium' : 'text-slate-700'
-                        }`}
-                      >
-                        <span>
-                          步 {st.step}: {st.itemCode} × {st.quantity}
-                        </span>
-                        <span className="text-[11px] text-slate-400 font-mono">{st.orient}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
+          {solutions.length > 0 && (
+            <select
+              value={currentSolution?.id ?? ''}
+              onChange={(e) => {
+                const sid = Number(e.target.value);
+                void (async () => {
+                  const full = await api.getSolution(sid);
+                  setCurrentSolution(full);
+                  if (full.plans?.[0]) await selectPlanById(full.plans[0].planId);
+                })();
+              }}
+              className="h-8 px-2 rounded border ind-border ind-subtle text-xs tabular-nums"
+            >
+              {solutions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  方案 #{s.id} ({s.sourceType}) · {(s.utilization * 100).toFixed(1)}% {s.adopted ? '★' : ''}
+                </option>
+              ))}
+            </select>
           )}
 
-          {rightTab === 'issues' && (
-            <div className="space-y-2">
-              {allIssues.length === 0 ? (
-                <div className="p-4 rounded bg-emerald-50 text-emerald-800 text-center">
-                  <CheckCircle2 className="w-5 h-5 mx-auto mb-1" />
-                  独立校验器检测通过，0 错误 0 警告
+          {currentPlan && (
+            <span className="text-xs px-2 py-1 rounded ind-subtle border ind-border tabular-nums hidden xl:inline-block">
+              {currentPlan.container.name} ({currentPlan.container.lengthMm}×{currentPlan.container.widthMm}×{currentPlan.container.heightMm})
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <input
+            ref={importSolutionRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleImportSolutionJson(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            onClick={() => importSolutionRef.current?.click()}
+            disabled={!currentOrderId}
+            className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] disabled:opacity-40 cursor-pointer"
+            title="导入外部 JSON 方案并由后端权威校验"
+          >
+            <Upload className="w-3.5 h-3.5" /> 导入
+          </button>
+
+          {currentSolution && (
+            <a
+              href={api.exportSolutionUrl(currentSolution.id)}
+              download={`solution-${currentSolution.id}.json`}
+              className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff]"
+              title="导出整组方案 JSON"
+            >
+              <Download className="w-3.5 h-3.5" /> 导出
+            </a>
+          )}
+
+          {currentPlan && (
+            <button
+              onClick={toggleEditMode}
+              className={`h-8 px-2.5 rounded border text-xs flex items-center gap-1 cursor-pointer ${
+                editMode
+                  ? 'border-[#1677ff] bg-[#1677ff] text-white'
+                  : 'ind-border hover:border-[#1677ff]'
+              }`}
+            >
+              <Move className="w-3.5 h-3.5" /> {editMode ? '退出微调' : '3D微调'}
+            </button>
+          )}
+
+          {currentSolution && (
+            <button
+              onClick={() => void handleAdopt()}
+              disabled={!currentSolution.canAdopt || currentSolution.adopted}
+              className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-amber-500 disabled:opacity-40 cursor-pointer"
+              title={currentSolution.canAdopt ? '采用当前方案' : '存在校验错误或必装未装'}
+            >
+              <Star className={`w-3.5 h-3.5 ${currentSolution.adopted ? 'fill-amber-400 text-amber-400' : ''}`} />
+              {currentSolution.adopted ? '已采用' : '采用方案'}
+            </button>
+          )}
+
+          <button
+            onClick={() => setShowSolveConfig((v) => !v)}
+            className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5" /> 求解设置
+          </button>
+
+          {isSolving ? (
+            <button
+              onClick={() => void handleCancelSolve()}
+              className="h-8 px-3 rounded bg-[#cf1322] text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" /> 取消求解
+            </button>
+          ) : (
+            <button
+              onClick={() => void handleSolve()}
+              disabled={!currentOrderId}
+              className="h-8 px-3.5 rounded bg-[#1677ff] hover:bg-[#4096ff] text-white text-xs font-medium flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+            >
+              <Calculator className="w-3.5 h-3.5" /> 开始求解
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 状态提示条：历史版本警示 (§6.8) / 求解实时进度 / 操作反馈 */}
+      {isHistoricalSolution && (
+        <div className="px-4 py-1.5 bg-amber-500/15 text-amber-800 dark:text-amber-200 border-b ind-border text-xs flex items-center justify-between shrink-0">
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5" />
+            当前方案基于订单版本 V{currentSolution.orderRevision} 生成，当前订单版本为 V{currentOrder.revision}。该方案仅用于历史查看，请重新求解。
+          </span>
+        </div>
+      )}
+
+      {isSolving && taskProgress && (
+        <div className="px-4 py-1.5 bg-blue-500/10 border-b ind-border text-xs flex items-center justify-between gap-4 shrink-0 tabular-nums">
+          <span className="font-medium text-[#1677ff]">{taskProgress.stage}</span>
+          <div className="flex-1 max-w-md h-2 rounded-full bg-slate-300/50 overflow-hidden">
+            <div
+              className="h-full bg-[#1677ff] transition-all"
+              style={{ width: `${Math.min(100, Math.round(taskProgress.progress * 100))}%` }}
+            />
+          </div>
+          <span>
+            最优利用率 {(taskProgress.bestUtilization * 100).toFixed(1)}% · 已装 {taskProgress.bestPlacedCount} 件
+          </span>
+        </div>
+      )}
+
+      {banner && (
+        <div
+          className={`px-4 py-1.5 border-b ind-border text-xs flex items-center justify-between shrink-0 ${
+            banner.type === 'err'
+              ? 'bg-red-500/15 text-[#cf1322] dark:text-[#ff7875]'
+              : banner.type === 'ok'
+                ? 'bg-emerald-500/15 text-[#16803d] dark:text-[#52c41a]'
+                : 'bg-blue-500/10 text-[#1677ff]'
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button onClick={() => setBanner(null)} className="cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 求解参数抽屉 */}
+      {showSolveConfig && (
+        <div className="px-4 py-2.5 ind-subtle border-b ind-border flex flex-wrap items-center gap-4 text-xs shrink-0">
+          <label className="flex items-center gap-1.5">
+            模式
+            <select
+              value={solveMode}
+              onChange={(e) => setSolveMode(e.target.value as SolveMode)}
+              className="h-7 px-2 rounded border ind-border ind-panel"
+            >
+              <option value="SINGLE">单箱装载</option>
+              <option value="MULTI">多箱装载</option>
+            </select>
+          </label>
+          {solveMode === 'MULTI' && (
+            <label className="flex items-center gap-1.5">
+              最大箱数
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={maxContainers}
+                onChange={(e) => setMaxContainers(Math.max(1, Number(e.target.value)))}
+                className="h-7 w-14 px-2 rounded border ind-border ind-panel tabular-nums"
+              />
+            </label>
+          )}
+          <label className="flex items-center gap-1.5">
+            优化目标
+            <select
+              value={solveObjective}
+              onChange={(e) => setSolveObjective(e.target.value as SolveObjective)}
+              className="h-7 px-2 rounded border ind-border ind-panel"
+            >
+              <option value="VOLUME">体积利用率优先</option>
+              <option value="VALUE">货物价值优先</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5">
+            预算模式
+            <select
+              value={budgetMode}
+              onChange={(e) => setBudgetMode(e.target.value as BudgetMode)}
+              className="h-7 px-2 rounded border ind-border ind-panel"
+            >
+              <option value="TIME">按耗时 (ms)</option>
+              <option value="EVALUATIONS">按评估次数</option>
+            </select>
+          </label>
+          {budgetMode === 'TIME' ? (
+            <input
+              type="number"
+              min={500}
+              max={60000}
+              step={500}
+              value={timeBudgetMs}
+              onChange={(e) => setTimeBudgetMs(Number(e.target.value))}
+              className="h-7 w-20 px-2 rounded border ind-border ind-panel tabular-nums"
+            />
+          ) : (
+            <input
+              type="number"
+              min={50}
+              max={5000}
+              step={50}
+              value={maxEvaluations}
+              onChange={(e) => setMaxEvaluations(Number(e.target.value))}
+              className="h-7 w-20 px-2 rounded border ind-border ind-panel tabular-nums"
+            />
+          )}
+          <button
+            onClick={() => setShowSolveConfig(false)}
+            className="ml-auto text-xs ind-text-secondary hover:text-[#1677ff] cursor-pointer"
+          >
+            收起配置
+          </button>
+        </div>
+      )}
+
+      {/* §4.3 中间三栏主区域：左侧面板 + 3D 视口 + 右侧面板 */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* 左侧面板（可折叠、可拖动宽度） */}
+        {!leftPanelCollapsed && (
+          <>
+            <aside
+              style={{ width: leftPanelWidth }}
+              className="ind-panel border-r ind-border flex flex-col min-h-0 shrink-0"
+            >
+              <div className="h-10 px-2 border-b ind-border flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['cargo', '货物'],
+                      ['display', '显示'],
+                      ['clip', '剖切'],
+                    ] as [LeftTab, string][]
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={() => setLeftTab(k)}
+                      className={`h-7 px-2.5 rounded text-xs font-medium cursor-pointer ${
+                        leftTab === k
+                          ? 'bg-[var(--color-selected-bg)] text-[#1677ff] dark:text-[#69b1ff]'
+                          : 'ind-text-secondary hover:bg-slate-500/10'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
-              ) : (
-                allIssues.map((iss, idx) => (
-                  <div
-                    key={idx}
-                    className={`p-2.5 rounded border ${
-                      iss.level === 'ERROR'
-                        ? 'bg-red-50 border-red-200 text-red-900'
-                        : 'bg-amber-50 border-amber-200 text-amber-900'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between font-mono font-semibold text-[11px]">
-                      <span>{iss.code}</span>
-                      <span>{iss.level}</span>
+                <button
+                  onClick={() => setLeftPanelCollapsed(true)}
+                  className="p-1 rounded hover:bg-slate-500/10 ind-text-secondary cursor-pointer"
+                  title="收起左侧面板"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
+                {leftTab === 'cargo' && (
+                  <>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 ind-text-secondary" />
+                      <input
+                        value={cargoSearch}
+                        onChange={(e) => setCargoSearch(e.target.value)}
+                        placeholder="搜索货物编码或名称..."
+                        className="w-full h-8 pl-8 pr-2.5 rounded border ind-border ind-subtle text-xs"
+                      />
                     </div>
-                    <p className="mt-1 text-slate-800">{iss.message}</p>
-                    {iss.itemIds.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {iss.itemIds.slice(0, 8).map((id) => (
+
+                    {(highlightedItemCode || hiddenItemCodes.length > 0) && (
+                      <div className="flex items-center justify-between text-[11px] px-2 py-1 rounded bg-blue-500/10 text-[#1677ff]">
+                        <span>
+                          {highlightedItemCode ? `已高亮 ${highlightedItemCode}` : ''}
+                          {hiddenItemCodes.length > 0 ? ` 已隐藏 ${hiddenItemCodes.length} 类` : ''}
+                        </span>
+                        <button
+                          onClick={() => {
+                            setHighlightedItemCode(null);
+                            clearHiddenItemCodes();
+                          }}
+                          className="underline cursor-pointer"
+                        >
+                          重置
+                        </button>
+                      </div>
+                    )}
+
+                    {cargoCards.length === 0 ? (
+                      <div className="text-xs ind-text-secondary text-center py-6">当前订单暂无货物</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {cargoCards.map((c) => {
+                          const isHidden = hiddenItemCodes.includes(c.code);
+                          const isHighlighted = highlightedItemCode === c.code;
+                          const pct = c.quantity > 0 ? Math.min(100, Math.round((c.placedInCurrentBox / c.quantity) * 100)) : 0;
+                          return (
+                            <div
+                              key={c.code}
+                              onClick={() => setHighlightedItemCode(isHighlighted ? null : c.code)}
+                              className={`p-2.5 rounded-md border transition cursor-pointer ${
+                                isHighlighted
+                                  ? 'border-[#1677ff] bg-[var(--color-selected-bg)]'
+                                  : 'ind-border ind-subtle hover:border-[#1677ff]/60'
+                              } ${isHidden ? 'opacity-50' : ''}`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className="w-3 h-3 rounded-sm shrink-0"
+                                    style={{ backgroundColor: c.color }}
+                                  />
+                                  <span className="text-xs font-semibold truncate">
+                                    {c.code} {c.name}
+                                  </span>
+                                  {c.priority === 'MUST' && (
+                                    <span className="text-[10px] px-1 rounded bg-red-500/15 text-[#cf1322] dark:text-[#ff7875] shrink-0">
+                                      必装
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleHiddenItemCode(c.code);
+                                  }}
+                                  className="p-1 rounded hover:bg-slate-500/15 ind-text-secondary cursor-pointer"
+                                  title={isHidden ? '显示该类型货物' : '隐藏该类型货物'}
+                                >
+                                  {isHidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                </button>
+                              </div>
+                              <div className="text-[11px] ind-text-secondary tabular-nums mt-1">
+                                {c.lengthMm}×{c.widthMm}×{c.heightMm} mm · {c.weightKg ?? '未知'}kg · {c.levelTag}
+                              </div>
+                              <div className="mt-1.5 flex items-center justify-between text-[11px] tabular-nums">
+                                <span>本箱已装 {c.placedInCurrentBox} / {c.quantity}</span>
+                                <span>{pct}%</span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-slate-300/40 overflow-hidden mt-1">
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{ width: `${pct}%`, backgroundColor: c.color }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {leftTab === 'display' && (
+                  <div className="space-y-4 text-xs">
+                    <div>
+                      <div className="font-semibold mb-1.5">箱体显示模式（§11.6）</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            ['TRANSPARENT', '半透明墙体'],
+                            ['FRAME', '仅线框'],
+                            ['SOLID', '实体墙体'],
+                            ['FLOOR_ONLY', '仅底板'],
+                            ['HIDDEN', '隐藏箱体'],
+                          ] as [ContainerDisplayMode, string][]
+                        ).map(([m, label]) => (
                           <button
-                            key={id}
-                            onClick={() => {
-                              const found = activePlacements.find((p) => p.id === id) ?? null;
-                              setSelectedPlacement(found ? { ...found } : null);
-                              sceneRef.current?.setSelected(
-                                id,
-                                editMode ? pickHighlightColor(id, liveReport) : 0xfacc15,
-                              );
-                            }}
-                            className="px-1.5 py-0.5 rounded bg-white/80 border border-current text-[10px] font-mono cursor-pointer"
+                            key={m}
+                            onClick={() => setContainerMode(m)}
+                            className={`h-8 px-2 rounded border text-left cursor-pointer ${
+                              containerMode === m
+                                ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                                : 'ind-border ind-subtle'
+                            }`}
                           >
-                            {id}
+                            {label}
                           </button>
                         ))}
                       </div>
-                    )}
+                    </div>
+
+                    <div>
+                      <div className="font-semibold mb-1.5">货物着色模式（§12.4）</div>
+                      <select
+                        value={colorMode}
+                        onChange={(e) => setColorMode(e.target.value as ColorMode)}
+                        className="w-full h-8 px-2 rounded border ind-border ind-subtle"
+                      >
+                        <option value="TYPE">按货物类型（色盲友好）</option>
+                        <option value="LEVEL">按层级标签 (BOTTOM/ANY/TOP)</option>
+                        <option value="WEIGHT">按重量热力梯度</option>
+                        <option value="STEP">按装载步骤顺序</option>
+                        <option value="GROUP">按货物分组</option>
+                        <option value="STATUS">按校验状态 (正常/警告/错误)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <div className="font-semibold mb-1.5">装入路径预览（§21.5）</div>
+                      <select
+                        value={pathMode}
+                        onChange={(e) => setPathMode(e.target.value as PathDisplayMode)}
+                        className="w-full h-8 px-2 rounded border ind-border ind-subtle"
+                      >
+                        <option value="OFF">隐藏全部路径</option>
+                        <option value="CURRENT">显示当前货物路径</option>
+                        <option value="BATCH">显示当前批次路径</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-2 pt-1">
+                      <div className="font-semibold">辅助视觉开关</div>
+                      {[
+                        ['显示货物边线', showEdges, setShowEdges],
+                        ['显示三维重心与投影', showCog, setShowCog],
+                        ['显示地面 500mm 网格', showGrid, setShowGrid],
+                        ['显示业务坐标轴', showAxes, setShowAxes],
+                        ['显示外侧尺寸标注', showDimensions, setShowDimensions],
+                        ['显示目标位置绿色虚线框', showTargetOutline, setShowTargetOutline],
+                        ['显示未来货物（幽灵模式）', ghostMode, setGhostMode],
+                      ].map(([label, val, setter]) => (
+                        <label key={label as string} className="flex items-center justify-between cursor-pointer">
+                          <span>{label as string}</span>
+                          <input
+                            type="checkbox"
+                            checked={val as boolean}
+                            onChange={(e) => (setter as (v: boolean) => void)(e.target.checked)}
+                            className="cursor-pointer"
+                          />
+                        </label>
+                      ))}
+                    </div>
                   </div>
-                ))
+                )}
+
+                {leftTab === 'clip' && (
+                  <div className="space-y-4 text-xs">
+                    <div className="ind-text-secondary">
+                      拖动滑块沿业务 X（长）、Y（宽）、Z（高）方向实时剖切集装箱内部货物。
+                    </div>
+                    {(
+                      [
+                        ['X 轴（箱长方向）', 'x', clipX],
+                        ['Y 轴（箱宽方向）', 'y', clipY],
+                        ['Z 轴（箱高方向）', 'z', clipZ],
+                      ] as [string, 'x' | 'y' | 'z', number][]
+                    ).map(([label, axis, val]) => (
+                      <div key={axis} className="space-y-1">
+                        <div className="flex justify-between tabular-nums">
+                          <span>{label}</span>
+                          <span className="font-medium">{Math.round(val * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.05}
+                          max={1}
+                          step={0.01}
+                          value={val}
+                          onChange={(e) => setClip(axis, Number(e.target.value))}
+                          className="w-full accent-[#1677ff]"
+                        />
+                      </div>
+                    ))}
+                    <button
+                      onClick={() => {
+                        resetClip();
+                        setLayerFilterZ(null);
+                      }}
+                      className="w-full h-8 rounded border ind-border hover:border-[#1677ff] flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> 一键恢复全部显示
+                    </button>
+
+                    {/* §16.3 按真实底面 Z 坐标分层查看 */}
+                    <div className="pt-3 border-t ind-border space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold flex items-center gap-1">
+                          <Layers className="w-3.5 h-3.5 text-[#1677ff]" /> 按底面高度分层查看
+                        </span>
+                        <select
+                          value={layerFilterMode}
+                          onChange={(e) => setLayerFilterMode(e.target.value as LayerFilterMode)}
+                          className="h-6 px-1.5 rounded border ind-border ind-subtle text-[11px]"
+                        >
+                          <option value="EXACT">仅看该层</option>
+                          <option value="UP_TO">累计至该层</option>
+                        </select>
+                      </div>
+                      {zLayers.length === 0 ? (
+                        <div className="ind-text-secondary text-[11px]">暂无分层数据</div>
+                      ) : (
+                        <div className="space-y-1">
+                          <button
+                            onClick={() => setLayerFilterZ(null)}
+                            className={`w-full h-7 px-2 rounded border text-left flex items-center justify-between cursor-pointer ${
+                              layerFilterZ === null
+                                ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                                : 'ind-border ind-subtle'
+                            }`}
+                          >
+                            <span>全部层</span>
+                            <span className="tabular-nums">{activePlacements.length} 件</span>
+                          </button>
+                          {zLayers.map((ly) => (
+                            <button
+                              key={ly.z}
+                              onClick={() => setLayerFilterZ(layerFilterZ === ly.z ? null : ly.z)}
+                              className={`w-full h-7 px-2 rounded border text-left flex items-center justify-between tabular-nums cursor-pointer ${
+                                layerFilterZ === ly.z
+                                  ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                                  : 'ind-border ind-subtle'
+                              }`}
+                            >
+                              <span>第 {ly.index} 层 · Z={ly.z}mm</span>
+                              <span>{ly.count} 件</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </aside>
+            <div
+              onMouseDown={(e) => startResize('left', e.clientX)}
+              className="w-1.5 cursor-col-resize hover:bg-[#1677ff]/40 transition shrink-0"
+              title="拖动调整左侧面板宽度"
+            />
+          </>
+        )}
+
+        {/* 中间 three.js 3D 视口（§6.6） */}
+        <section
+          ref={sceneHostRef}
+          className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-[var(--color-scene-bg)]"
+        >
+          <div ref={mountRef} className="w-full h-full" />
+
+          {/* 展开被收起的侧边栏快捷按钮 */}
+          {leftPanelCollapsed && (
+            <button
+              onClick={() => setLeftPanelCollapsed(false)}
+              className="absolute top-3 left-3 z-20 h-8 w-8 rounded-md ind-panel border shadow-sm flex items-center justify-center hover:border-[#1677ff] cursor-pointer"
+              title="展开左侧面板"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+          )}
+          {rightPanelCollapsed && (
+            <button
+              onClick={() => setRightPanelCollapsed(false)}
+              className="absolute top-3 right-3 z-20 h-8 w-8 rounded-md ind-panel border shadow-sm flex items-center justify-center hover:border-[#1677ff] cursor-pointer"
+              title="展开右侧面板"
+            >
+              <PanelRightOpen className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* §6.6 顶部悬浮视角预设栏 */}
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 ind-panel border rounded-md shadow-sm px-1.5 py-1 flex items-center gap-1 text-xs">
+            {(
+              [
+                ['ISO', '等轴测'],
+                ['TOP', '俯视'],
+                ['LEFT', '左视'],
+                ['RIGHT', '右视'],
+                ['DOOR', '箱门'],
+                ['INSIDE', '箱内'],
+              ] as [CameraPreset, string][]
+            ).map(([preset, label]) => (
+              <button
+                key={preset}
+                onClick={() => {
+                  setCameraMode('FREE');
+                  sceneRef.current?.setCameraPreset(preset, true);
+                }}
+                className="h-7 px-2 rounded hover:bg-slate-500/10 transition cursor-pointer"
+              >
+                {label}
+              </button>
+            ))}
+            <div className="w-px h-4 bg-[var(--color-border)] mx-0.5" />
+            <button
+              onClick={() => sceneRef.current?.setCameraPreset('ISO', true)}
+              className="h-7 px-2 rounded hover:bg-slate-500/10 flex items-center gap-1 cursor-pointer"
+              title="重置默认视角"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={toggleFullscreen}
+              className="h-7 px-2 rounded hover:bg-slate-500/10 flex items-center gap-1 cursor-pointer"
+              title="全屏查看三维场景"
+            >
+              <Maximize className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* §6.6 右侧浮动快捷工具栏 */}
+          <div className="absolute right-3 top-1/2 -translate-y-1/2 z-10 ind-panel border rounded-md shadow-sm p-1 flex flex-col gap-1">
+            {[
+              { icon: ZoomIn, title: '放大视角', onClick: () => sceneRef.current?.zoomBy(0.8), active: false },
+              { icon: ZoomOut, title: '缩小视角', onClick: () => sceneRef.current?.zoomBy(1.25), active: false },
+              {
+                icon: Scissors,
+                title: '剖切控制',
+                onClick: () => {
+                  setLeftPanelCollapsed(false);
+                  setLeftTab('clip');
+                },
+                active: clipX < 0.99 || clipY < 0.99 || clipZ < 0.99,
+              },
+              {
+                icon: Box,
+                title: '切换透明/线框箱体',
+                onClick: () => setContainerMode(containerMode === 'TRANSPARENT' ? 'FRAME' : 'TRANSPARENT'),
+                active: containerMode === 'FRAME',
+              },
+              {
+                icon: Crosshair,
+                title: '显示/隐藏三维重心',
+                onClick: () => setShowCog(!showCog),
+                active: showCog,
+              },
+              {
+                icon: Route,
+                title: '切换装入路径显示',
+                onClick: () => setPathMode(pathMode === 'OFF' ? 'BATCH' : 'OFF'),
+                active: pathMode !== 'OFF',
+              },
+              {
+                icon: Move,
+                title: '3D 单件拖拽微调',
+                onClick: toggleEditMode,
+                active: editMode,
+              },
+            ].map((btn) => {
+              const Icon = btn.icon;
+              return (
+                <button
+                  key={btn.title}
+                  onClick={btn.onClick}
+                  title={btn.title}
+                  aria-label={btn.title}
+                  className={`w-8 h-8 rounded flex items-center justify-center transition cursor-pointer ${
+                    btn.active
+                      ? 'bg-[#1677ff] text-white'
+                      : 'hover:bg-slate-500/10 ind-text-secondary'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 3D 微调模式悬浮操作栏 */}
+          {editMode && (
+            <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 ind-panel border-2 border-[#1677ff] rounded-lg shadow-lg px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-[#1677ff]">3D 微调模式</span>
+              <span className="ind-text-secondary">步进</span>
+              {[1, 10, 50].map((v) => (
+                <button
+                  key={v}
+                  onClick={() => setSnapMm(v)}
+                  className={`h-6 px-2 rounded border cursor-pointer tabular-nums ${
+                    snapMm === v ? 'bg-[#1677ff] text-white border-[#1677ff]' : 'ind-border'
+                  }`}
+                >
+                  {v}mm
+                </button>
+              ))}
+              {selectedPlacement && (
+                <>
+                  <button
+                    onClick={() =>
+                      mutateSelectedDraft((p, all) => ({ ...p, z: computeDropZ(p, all) }))
+                    }
+                    className="h-6 px-2 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowDownToLine className="w-3 h-3" /> 落地贴合
+                  </button>
+                  <select
+                    value={selectedPlacement.orient}
+                    onChange={(e) =>
+                      mutateSelectedDraft((p) =>
+                        rotatePlacementOrient(p, e.target.value as Orientation, orderDetail?.items),
+                      )
+                    }
+                    className="h-6 px-1.5 rounded border ind-border ind-subtle"
+                  >
+                    {ALL_ORIENTATIONS.map((o) => (
+                      <option key={o} value={o}>
+                        姿态 {o}
+                      </option>
+                    ))}
+                  </select>
+                </>
               )}
+              <button
+                onClick={undoDraft}
+                disabled={draftUndoStack.length === 0}
+                className="h-6 px-2 rounded border ind-border disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+              >
+                <Undo2 className="w-3 h-3" /> 撤销
+              </button>
+              <button
+                onClick={resetDraft}
+                className="h-6 px-2 rounded border ind-border flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" /> 重置
+              </button>
+              <button
+                onClick={() => void saveDraftAsDerived()}
+                disabled={savingDraft}
+                className="h-6 px-2.5 rounded bg-[#16803d] text-white font-medium flex items-center gap-1 cursor-pointer"
+              >
+                <Save className="w-3 h-3" /> {savingDraft ? '保存中...' : '保存为派生方案'}
+              </button>
             </div>
           )}
 
-          {rightTab === 'unplaced' && (
-            <div className="space-y-2">
-              {allUnplaced.length === 0 ? (
-                <div className="p-4 rounded bg-emerald-50 text-emerald-800 text-center">
-                  所有货物已全部装入！
-                </div>
-              ) : (
-                allUnplaced.map((u, idx) => (
-                  <div key={idx} className="p-2.5 rounded border border-slate-200 bg-slate-50 space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">
-                        {u.itemCode} · {u.itemName}
-                      </span>
-                      <span className="font-mono text-red-600 font-semibold">× {u.quantity}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[10px]">
-                      <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-mono">
-                        {u.reasonCode}
-                      </span>
-                      {u.priority === 'MUST' && (
-                        <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-medium">必装</span>
-                      )}
-                      {u.provenImpossible && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">单箱不可装</span>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-slate-600">{u.reasonMessage}</p>
-                  </div>
-                ))
-              )}
+          {/* §15.1 鼠标悬停轻量浮层 Tooltip */}
+          {hoverInfo && !editMode && (
+            <div
+              className="pointer-events-none absolute z-30 ind-panel border rounded-md shadow-md px-2.5 py-2 text-xs tabular-nums min-w-[160px]"
+              style={{
+                left: Math.min(hoverInfo.screenX + 14, (sceneHostRef.current?.clientWidth ?? 800) - 190),
+                top: Math.max(12, hoverInfo.screenY - 10),
+              }}
+            >
+              <div className="font-semibold">{hoverInfo.placement.id}</div>
+              <div className="ind-text-secondary">
+                {hoverInfo.placement.l}×{hoverInfo.placement.w}×{hoverInfo.placement.h} mm
+              </div>
+              <div className="ind-text-secondary">
+                {hoverInfo.placement.weightKg == null ? '重量未知' : `${hoverInfo.placement.weightKg} kg`} ·{' '}
+                {hoverInfo.placement.levelTag} · 第 {hoverInfo.placement.step} 步
+              </div>
             </div>
           )}
+
+          {/* 短提示 Toast（如「已切换为自由视角」） */}
+          {toastMsg && (
+            <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-full bg-slate-900/85 text-white text-xs shadow">
+              {toastMsg}
+            </div>
+          )}
+
+          {/* §6.6 左下角状态 HUD */}
+          {currentPlan && (
+            <div className="absolute bottom-3 left-3 z-10 ind-panel/90 border rounded-md px-2.5 py-1.5 text-[11px] tabular-nums shadow-sm pointer-events-none">
+              <div className="font-semibold">
+                {currentPlan.container.name} · 第 {currentPlan.containerNo} 箱
+              </div>
+              <div className="ind-text-secondary">
+                已显示 {liveStats?.placedCount ?? 0} / {liveStats?.totalInBox ?? 0} 件 · {containerMode}
+              </div>
+            </div>
+          )}
+
+          {/* §9.4 底部居中多箱切换标签 */}
+          {currentSolution?.plans && currentSolution.plans.length > 1 && (
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 ind-panel border rounded-md shadow-sm p-1 flex items-center gap-1 text-xs">
+              {currentSolution.plans.map((p) => (
+                <button
+                  key={p.planId}
+                  onClick={() => void selectPlanById(p.planId)}
+                  className={`h-7 px-2.5 rounded tabular-nums cursor-pointer ${
+                    currentPlan?.planId === p.planId
+                      ? 'bg-[#1677ff] text-white font-medium'
+                      : 'hover:bg-slate-500/10'
+                  }`}
+                >
+                  第{p.containerNo}箱 {(p.summary.utilization * 100).toFixed(1)}%
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* §15.7 孤立查看退出浮标 */}
+          {isolatedIds && (
+            <div className="absolute top-14 right-14 z-20 px-3 py-1.5 rounded-md bg-amber-500 text-white text-xs font-medium shadow flex items-center gap-2">
+              <span>孤立查看中（仅显示 {isolatedIds.length} 件）</span>
+              <button
+                onClick={() => setIsolatedIds(null)}
+                className="underline cursor-pointer"
+              >
+                恢复全部 (Esc)
+              </button>
+            </div>
+          )}
+
+          {/* §30.5 WebGL 不可用友好降级卡片 */}
+          {webglError && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center p-6 bg-[var(--color-scene-bg)]">
+              <div className="ind-panel border rounded-lg p-6 max-w-md space-y-3 shadow">
+                <div className="flex items-center gap-2 text-[#cf1322] font-semibold text-sm">
+                  <AlertTriangle className="w-5 h-5" />
+                  当前浏览器或设备无法初始化三维渲染
+                </div>
+                <div className="text-xs ind-text-secondary space-y-1">
+                  <div>请尝试以下操作：</div>
+                  <div>1. 更新浏览器至最新版本。</div>
+                  <div>2. 在浏览器设置中开启硬件加速。</div>
+                  <div>3. 检查显卡驱动是否正常。</div>
+                  <div>4. 更换支持 WebGL 的设备。</div>
+                </div>
+                <div className="text-xs text-[#1677ff]">
+                  您仍可在右侧正常查看方案统计、装载步骤清单、未装清单及导出 PDF / CAD / JSON 数据。
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!currentPlan && !webglError && (
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <div className="ind-panel border rounded-lg px-6 py-5 text-center shadow-sm max-w-sm">
+                <Box className="w-8 h-8 text-[#1677ff] mx-auto mb-2" />
+                <div className="text-sm font-semibold">暂无三维装箱方案</div>
+                <div className="text-xs ind-text-secondary mt-1">
+                  请在上方选择订单后点击「开始求解」，或导入已有的 JSON 装箱方案。
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* 右侧面板（可折叠、可拖动宽度，§6.5） */}
+        {!rightPanelCollapsed && (
+          <>
+            <div
+              onMouseDown={(e) => startResize('right', e.clientX)}
+              className="w-1.5 cursor-col-resize hover:bg-[#1677ff]/40 transition shrink-0"
+              title="拖动调整右侧面板宽度"
+            />
+            <aside
+              style={{ width: rightPanelWidth }}
+              className="ind-panel border-l ind-border flex flex-col min-h-0 shrink-0"
+            >
+              <div className="h-10 px-2 border-b ind-border flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['stats', '统计'],
+                      ['detail', '详情'],
+                      ['unplaced', `未装(${sortedUnplaced.length})`],
+                      ['issues', `校验(${activeIssues.length})`],
+                    ] as [RightTab, string][]
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={() => setRightTab(k)}
+                      className={`h-7 px-2 rounded text-xs font-medium cursor-pointer ${
+                        rightTab === k
+                          ? 'bg-[var(--color-selected-bg)] text-[#1677ff] dark:text-[#69b1ff]'
+                          : 'ind-text-secondary hover:bg-slate-500/10'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={() => setRightPanelCollapsed(true)}
+                  className="p-1 rounded hover:bg-slate-500/10 ind-text-secondary cursor-pointer"
+                  title="收起右侧面板"
+                >
+                  <PanelRightClose className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 text-xs">
+                {rightTab === 'stats' && (
+                  liveStats && currentPlan ? (
+                    <div className="space-y-3">
+                      {/* §23.1 当前进度 vs 最终方案双维度对照 */}
+                      <div className="p-3 rounded-md border ind-border ind-subtle space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="ind-text-secondary">当前已到位体积利用率</span>
+                          <span className="text-[11px] ind-text-secondary tabular-nums">
+                            最终方案 {(currentPlan.summary.utilization * 100).toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="text-2xl font-semibold tabular-nums text-[#1677ff]">
+                          {(liveStats.utilization * 100).toFixed(2)}%
+                        </div>
+                        <div className="h-2 rounded-full bg-slate-300/40 overflow-hidden">
+                          <div
+                            className="h-full bg-[#1677ff] transition-all"
+                            style={{ width: `${Math.min(100, liveStats.utilization * 100)}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] ind-text-secondary tabular-nums pt-0.5">
+                          <span>已到位 {liveStats.placedCount} / {liveStats.totalInBox} 件</span>
+                          <span>最终总重 {currentPlan.summary.totalWeightKg.toFixed(1)} kg</span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 tabular-nums">
+                        <div className="p-2.5 rounded border ind-border ind-subtle">
+                          <div className="ind-text-secondary">本箱已到位</div>
+                          <div className="text-base font-semibold mt-0.5">
+                            {liveStats.placedCount} / {liveStats.totalInBox} 件
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => setRightTab('unplaced')}
+                          className="p-2.5 rounded border ind-border ind-subtle text-left hover:border-[#1677ff] cursor-pointer"
+                        >
+                          <div className="ind-text-secondary">整单未装</div>
+                          <div
+                            className={`text-base font-semibold mt-0.5 ${
+                              (currentSolution?.unplacedCount ?? 0) > 0 ? 'text-[#cf1322]' : 'text-[#16803d]'
+                            }`}
+                          >
+                            {currentSolution?.unplacedCount ?? 0} 件
+                          </div>
+                        </button>
+                        <div className="p-2.5 rounded border ind-border ind-subtle">
+                          <div className="ind-text-secondary">已装重量</div>
+                          <div className="text-base font-semibold mt-0.5">
+                            {liveStats.totalWeightKg.toFixed(1)} kg
+                          </div>
+                          <div className="text-[11px] ind-text-secondary">
+                            载重 {(liveStats.weightUtilization * 100).toFixed(1)}%
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => setRightTab('issues')}
+                          className="p-2.5 rounded border ind-border ind-subtle text-left hover:border-[#1677ff] cursor-pointer"
+                        >
+                          <div className="ind-text-secondary">约束校验</div>
+                          <div
+                            className={`text-base font-semibold mt-0.5 ${
+                              activeIssues.some((i) => i.level === 'ERROR')
+                                ? 'text-[#cf1322]'
+                                : 'text-[#16803d]'
+                            }`}
+                          >
+                            {activeIssues.length === 0 ? '全部通过' : `${activeIssues.length} 项`}
+                          </div>
+                        </button>
+                      </div>
+
+                      {/* 重心卡片（§23.6） */}
+                      <div className="p-3 rounded-md border ind-border ind-subtle space-y-1.5 tabular-nums">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold">静态质量重心</span>
+                          <button
+                            onClick={() => setShowCog(!showCog)}
+                            className="text-[11px] text-[#1677ff] hover:underline cursor-pointer"
+                          >
+                            {showCog ? '隐藏3D重心' : '在3D中显示'}
+                          </button>
+                        </div>
+                        {liveStats.cog ? (
+                          <>
+                            <div>
+                              X: {Math.round(liveStats.cog.x)}mm · Y: {Math.round(liveStats.cog.y)}mm · Z:{' '}
+                              {Math.round(liveStats.cog.z)}mm
+                            </div>
+                            <div className="ind-text-secondary">
+                              纵向偏移{' '}
+                              {(((liveStats.cog.x - currentPlan.container.lengthMm / 2) / currentPlan.container.lengthMm) * 100).toFixed(1)}%
+                              · 横向偏移{' '}
+                              {(((liveStats.cog.y - currentPlan.container.widthMm / 2) / currentPlan.container.widthMm) * 100).toFixed(1)}%
+                            </div>
+                          </>
+                        ) : (
+                          <div className="ind-text-secondary">重量信息不完整或尚未装入，无法计算有效重心</div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="ind-text-secondary text-center py-8">暂无统计数据</div>
+                  )
+                )}
+
+                {rightTab === 'detail' && (
+                  multiSelectSummary ? (
+                    <div className="space-y-3 tabular-nums">
+                      <div className="font-semibold text-sm">已多选 {multiSelectSummary.count} 件货物</div>
+                      <div className="p-3 rounded border ind-border ind-subtle space-y-1.5">
+                        <div>汇总体积：{multiSelectSummary.volumeM3.toFixed(3)} m³</div>
+                        <div>
+                          汇总重量：
+                          {multiSelectSummary.weightKg == null
+                            ? '包含未知重量货物'
+                            : `${multiSelectSummary.weightKg.toFixed(2)} kg`}
+                        </div>
+                        <div>所在步骤范围：第 {multiSelectSummary.stepRange} 步</div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          onClick={() =>
+                            setIsolatedIds(isolatedIds ? null : selectedIds.slice())
+                          }
+                          className="h-8 rounded border ind-border hover:border-[#1677ff] cursor-pointer"
+                        >
+                          {isolatedIds ? '退出孤立查看' : '孤立查看选中'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setSelectedIds([]);
+                            setSelectedPlacement(null);
+                            setIsolatedIds(null);
+                            sceneRef.current?.setSelectedIds([]);
+                          }}
+                          className="h-8 rounded border ind-border cursor-pointer"
+                        >
+                          清空多选
+                        </button>
+                      </div>
+                    </div>
+                  ) : selectedPlacement ? (
+                    <div className="space-y-3 tabular-nums">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-sm font-semibold">{selectedPlacement.id}</div>
+                          <div className="ind-text-secondary">类型 {selectedPlacement.itemCode}</div>
+                        </div>
+                        <button
+                          onClick={() => sceneRef.current?.focusOnPlacement(selectedPlacement)}
+                          className="h-7 px-2 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Focus className="w-3.5 h-3.5" /> 聚焦
+                        </button>
+                      </div>
+
+                      <div className="p-2.5 rounded border ind-border ind-subtle space-y-1">
+                        <div>实际摆放尺寸：{selectedPlacement.l} × {selectedPlacement.w} × {selectedPlacement.h} mm</div>
+                        <div>坐标 (X, Y, Z)：{selectedPlacement.x}, {selectedPlacement.y}, {selectedPlacement.z} mm</div>
+                        <div>朝向：{selectedPlacement.orient} · 层级：{selectedPlacement.levelTag} · 优先级：{selectedPlacement.priority}</div>
+                        <div>装载顺序：seq #{selectedPlacement.seq} · 第 {selectedPlacement.step} 步</div>
+                        <div>
+                          自重：{selectedPlacement.weightKg == null ? '未知' : `${selectedPlacement.weightKg} kg`} · 最大承压：
+                          {selectedPlacement.maxLoadKg == null ? '不限/未知' : `${selectedPlacement.maxLoadKg} kg`}
+                        </div>
+                      </div>
+
+                      {/* 3D 微调模式下提供数值精调输入 */}
+                      {editMode && (
+                        <div className="p-2.5 rounded border border-[#1677ff]/40 space-y-2">
+                          <div className="font-semibold text-[#1677ff]">坐标数值精调 (mm)</div>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(['x', 'y', 'z'] as const).map((axis) => (
+                              <label key={axis} className="space-y-0.5">
+                                <span className="uppercase ind-text-secondary">{axis}</span>
+                                <input
+                                  type="number"
+                                  step={snapMm}
+                                  value={selectedPlacement[axis]}
+                                  onChange={(e) => {
+                                    const val = Math.round(Number(e.target.value));
+                                    if (!Number.isFinite(val)) return;
+                                    mutateSelectedDraft((p) => ({ ...p, [axis]: axis === 'z' ? Math.max(0, val) : val }));
+                                  }}
+                                  className="w-full h-7 px-1.5 rounded border ind-border ind-panel"
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* §15.4 & §15.7 联动按钮 */}
+                      <div className="space-y-1.5">
+                        <button
+                          onClick={() =>
+                            setIsolatedIds(
+                              isolatedIds?.length === 1 && isolatedIds[0] === selectedPlacement.id
+                                ? null
+                                : [selectedPlacement.id],
+                            )
+                          }
+                          className={`w-full h-8 rounded border text-left px-3 cursor-pointer ${
+                            isolatedIds?.includes(selectedPlacement.id)
+                              ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                              : 'ind-border hover:border-[#1677ff]'
+                          }`}
+                        >
+                          {isolatedIds?.includes(selectedPlacement.id) ? '退出孤立查看 (Esc)' : '孤立查看当前货物'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            const rel = sceneRef.current?.highlightSupportRelations(selectedPlacement.id);
+                            if (rel) setSupportInfo(rel);
+                          }}
+                          className="w-full h-8 rounded border ind-border hover:border-[#1677ff] text-left px-3 cursor-pointer"
+                        >
+                          查看支撑关系（绿=下方支撑 / 橙=上方承压）
+                        </button>
+                        <button
+                          onClick={() => sceneRef.current?.previewPlacementPath(selectedPlacement)}
+                          className="w-full h-8 rounded border ind-border hover:border-[#1677ff] text-left px-3 cursor-pointer"
+                        >
+                          查看装入路径与目标轮廓
+                        </button>
+                        <button
+                          onClick={() => animRef.current?.seekToStep(selectedPlacement.step)}
+                          className="w-full h-8 rounded border ind-border hover:border-[#1677ff] text-left px-3 cursor-pointer"
+                        >
+                          定位到第 {selectedPlacement.step} 装载步骤
+                        </button>
+                      </div>
+
+                      {supportInfo && (
+                        <div className="p-2.5 rounded border ind-border ind-subtle space-y-1.5">
+                          <div className="font-semibold flex items-center justify-between">
+                            <span>支撑关系分析（§16.4）</span>
+                            <span className="text-[#16803d] dark:text-[#52c41a]">
+                              支撑率 {(supportInfo.supportRatio * 100).toFixed(1)}%
+                            </span>
+                          </div>
+                          {supportInfo.isOnFloor ? (
+                            <div>直接放置于集装箱底板（底板 100% 支撑）</div>
+                          ) : supportInfo.supporters.length > 0 ? (
+                            <div className="space-y-1">
+                              <div className="ind-text-secondary">下方直接支撑物（{supportInfo.supporters.length}）：</div>
+                              {supportInfo.supporters.map((s) => (
+                                <div key={s.placement.id} className="pl-2 flex items-center justify-between">
+                                  <span>• {s.placement.id}</span>
+                                  <span>
+                                    占比 {(s.areaShare * 100).toFixed(1)}%
+                                    {s.loadShareKg != null ? ` · 分担 ${s.loadShareKg}kg` : ''}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-[#cf1322]">无直接下方支撑物</div>
+                          )}
+                          <div>
+                            上方承压物（{supportInfo.supported.length}）：
+                            {supportInfo.supported.length > 0
+                              ? supportInfo.supported.map((s) => s.placement.id).join(', ')
+                              : '无'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="ind-text-secondary text-center py-8">
+                      在三维场景中单击货物查看详情，按住 Ctrl/Shift 单击可多选汇总。
+                    </div>
+                  )
+                )}
+
+                {rightTab === 'unplaced' && (
+                  sortedUnplaced.length === 0 ? (
+                    <div className="text-center py-8 text-[#16803d] dark:text-[#52c41a] flex flex-col items-center gap-1.5">
+                      <CheckCircle2 className="w-6 h-6" />
+                      <span>所有货物均已装入集装箱</span>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {sortedUnplaced.map((u, idx) => (
+                        <div
+                          key={`${u.itemCode}-${idx}`}
+                          className={`p-2.5 rounded border ${
+                            u.priority === 'MUST'
+                              ? 'border-red-500/50 bg-red-500/10'
+                              : 'ind-border ind-subtle'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold">
+                              {u.itemCode} {u.itemName}
+                            </span>
+                            <span className="tabular-nums font-semibold text-[#cf1322] dark:text-[#ff7875]">
+                              未装 {u.quantity} 件
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            {u.priority === 'MUST' && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#cf1322] text-white">必装未装</span>
+                            )}
+                            <span className="ind-text-secondary">
+                              {UNPLACED_REASON_LABELS[u.reasonCode] || u.reasonMessage || u.reasonCode}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                )}
+
+                {rightTab === 'issues' && (
+                  <div className="space-y-2">
+                    <button
+                      onClick={() => void handleRevalidate()}
+                      disabled={!currentSolution}
+                      className="w-full h-8 rounded border ind-border hover:border-[#1677ff] flex items-center justify-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" /> 触发后端权威复检
+                    </button>
+                    {activeIssues.length === 0 ? (
+                      <div className="text-center py-6 text-[#16803d] dark:text-[#52c41a]">
+                        所有 E01–E14 物理与业务约束校验通过
+                      </div>
+                    ) : (
+                      activeIssues.map((iss, idx) => (
+                        <div
+                          key={idx}
+                          onClick={() => {
+                            if (iss.itemIds?.length) {
+                              setSelectedIds(iss.itemIds);
+                              sceneRef.current?.setSelectedIds(iss.itemIds, iss.level === 'ERROR' ? 0xef4444 : 0xf59e0b);
+                              const first = activePlacements.find((p) => p.id === iss.itemIds[0]);
+                              if (first) {
+                                setSelectedPlacement(first);
+                                sceneRef.current?.focusOnPlacement(first);
+                              }
+                            }
+                          }}
+                          className={`p-2.5 rounded border cursor-pointer ${
+                            iss.level === 'ERROR'
+                              ? 'border-red-500/40 bg-red-500/10'
+                              : 'border-amber-500/40 bg-amber-500/10'
+                          }`}
+                        >
+                          <div className="font-semibold flex items-center justify-between">
+                            <span>{iss.code}</span>
+                            <span className="text-[10px]">{iss.level}</span>
+                          </div>
+                          <div className="mt-0.5">{iss.message}</div>
+                          {iss.itemIds?.length > 0 && (
+                            <div className="text-[11px] ind-text-secondary mt-1 truncate">
+                              涉及：{iss.itemIds.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            </aside>
+          </>
+        )}
+      </div>
+
+      {/* §6.7 底部步骤指导与动画播放控制栏 */}
+      {!currentPlan ? (
+        <footer className="h-10 px-4 border-t ind-border ind-panel flex items-center justify-center text-xs ind-text-secondary shrink-0">
+          完成装箱计算后可查看装载步骤与三维装载动画
+        </footer>
+      ) : (
+        <footer className="min-h-[116px] px-4 py-2 border-t ind-border ind-panel flex flex-col justify-between gap-2 shrink-0">
+          {/* 上排：标准化步骤文字指导（§22.2） */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            {currentStepInfo ? (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+                <span className="text-sm font-semibold text-[#1677ff]">
+                  第 {currentStepInfo.step} / {currentStepInfo.totalSteps} 步
+                </span>
+                <span className="font-medium">
+                  装入 {currentStepInfo.itemCode} × {currentStepInfo.quantity} 件（横向 {currentStepInfo.columns} 列，纵深 {currentStepInfo.rows} 排）
+                </span>
+                <span className="ind-text-secondary">
+                  距箱门 {currentStepInfo.distanceDoorMm}mm · 距左壁 {currentStepInfo.distanceLeftMm}mm · 距右壁 {currentStepInfo.distanceRightMm}mm · 距箱底 {currentStepInfo.distanceFloorMm}mm
+                </span>
+                <span className="ind-text-secondary">
+                  本步重 {currentStepInfo.stepWeightKg == null ? '未知' : `${currentStepInfo.stepWeightKg}kg`}
+                </span>
+                {currentStepInfo.warnings.slice(0, 2).map((w) => (
+                  <span key={w} className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-200 text-[11px]">
+                    {w}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="ind-text-secondary">当前方案暂无装载步骤</span>
+            )}
+          </div>
+
+          {/* 下排：播放控制 + 进度条 + 倍速 + 跟随 + 现场模式 + 导出 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => animRef.current?.seekToStep(0)}
+                className="h-8 w-8 rounded border ind-border flex items-center justify-center hover:border-[#1677ff] cursor-pointer"
+                title="跳至首步（空箱）"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => animRef.current?.prevStep()}
+                className="h-8 w-8 rounded border ind-border flex items-center justify-center hover:border-[#1677ff] cursor-pointer"
+                title="上一步"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => animRef.current?.togglePlayPause()}
+                className="h-8 px-3 rounded bg-[#1677ff] hover:bg-[#4096ff] text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+                title={playbackMode === 'PLAYING' ? '暂停动画' : '播放装载动画'}
+              >
+                {playbackMode === 'PLAYING' ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {playbackMode === 'PLAYING' ? '暂停' : '播放'}
+              </button>
+              <button
+                onClick={() => animRef.current?.nextStep()}
+                className="h-8 w-8 rounded border ind-border flex items-center justify-center hover:border-[#1677ff] cursor-pointer"
+                title="下一步"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => animRef.current?.seekToStep(totalSteps)}
+                className="h-8 w-8 rounded border ind-border flex items-center justify-center hover:border-[#1677ff] cursor-pointer"
+                title="跳至末步（全部装完）"
+              >
+                <SkipForward className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-w-[140px] flex items-center gap-2">
+              <input
+                type="range"
+                min={0}
+                max={totalSteps}
+                value={completedStep}
+                onChange={(e) => animRef.current?.seekToStep(Number(e.target.value))}
+                className="flex-1 accent-[#1677ff]"
+              />
+              <span className="text-xs tabular-nums ind-text-secondary w-12 text-right">
+                {completedStep}/{totalSteps}
+              </span>
+            </div>
+
+            {/* 附录 B 倍速：0.5× / 1× / 2× / 4× */}
+            <select
+              value={speed}
+              onChange={(e) => setSpeed(Number(e.target.value))}
+              className="h-8 px-2 rounded border ind-border ind-subtle text-xs tabular-nums"
+              title="播放倍速"
+            >
+              {[0.5, 1, 2, 4].map((s) => (
+                <option key={s} value={s}>
+                  {s}×
+                </option>
+              ))}
+            </select>
+
+            <button
+              onClick={() => setCameraMode(cameraMode === 'FOLLOW' ? 'FREE' : 'FOLLOW')}
+              className={`h-8 px-2.5 rounded border text-xs cursor-pointer ${
+                cameraMode === 'FOLLOW'
+                  ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                  : 'ind-border'
+              }`}
+              title="按业务步骤平滑跟随相机"
+            >
+              相机跟随
+            </button>
+
+            <button
+              onClick={() => setAnimationEnabled(!animationEnabled)}
+              className={`h-8 px-2.5 rounded border text-xs cursor-pointer ${
+                animationEnabled
+                  ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                  : 'ind-border ind-text-secondary'
+              }`}
+              title="开启/关闭平滑滑入动画"
+            >
+              动画:{animationEnabled ? '开' : '关'}
+            </button>
+
+            <button
+              onClick={() => setFieldMode(true)}
+              className="h-8 px-2.5 rounded border border-[#16803d] text-[#16803d] dark:text-[#52c41a] text-xs font-medium flex items-center gap-1 hover:bg-emerald-500/10 cursor-pointer"
+              title="进入手机/现场大按钮作业指导模式"
+            >
+              <Smartphone className="w-3.5 h-3.5" /> 现场模式
+            </button>
+
+            <button
+              onClick={handleScreenshot}
+              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
+              title="导出当前 3D 视口 PNG 截图"
+            >
+              <Camera className="w-3.5 h-3.5" /> PNG
+            </button>
+
+            <button
+              onClick={handleFourViewScreenshot}
+              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
+              title="导出等轴测/俯视/左视/箱门四视角合页 PNG"
+            >
+              <Grid2x2 className="w-3.5 h-3.5" /> 四视角
+            </button>
+
+            <button
+              onClick={() => void handleExportPdf()}
+              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
+              title="导出中文 PDF 装箱指导书（含四视角与未装清单）"
+            >
+              <FileText className="w-3.5 h-3.5" /> PDF
+            </button>
+
+            <button
+              onClick={handleExportDxf}
+              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
+              title="导出 AutoCAD DXF 图纸（含 3D 模型与 2D 工程三视图，单位 mm）"
+            >
+              <FileCode2 className="w-3.5 h-3.5" /> CAD(DXF)
+            </button>
+
+            <button
+              onClick={handleToggleRecordVideo}
+              className={`h-8 px-2 rounded border text-xs flex items-center gap-1 cursor-pointer ${
+                isRecording
+                  ? 'border-[#cf1322] bg-[#cf1322] text-white'
+                  : 'ind-border hover:border-[#1677ff]'
+              }`}
+              title="录制 3D 装载动画视频 (WebM)"
+            >
+              <Video className="w-3.5 h-3.5" /> {isRecording ? '停止录制' : '录屏'}
+            </button>
+          </div>
+        </footer>
+      )}
+
+      {/* §8.2 求解前预检弹窗 */}
+      {precheckModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="ind-panel border rounded-lg max-w-lg w-full p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-base flex items-center gap-2">
+                <AlertTriangle
+                  className={`w-5 h-5 ${precheckModal.pass ? 'text-amber-500' : 'text-[#cf1322]'}`}
+                />
+                求解前预检结果
+              </div>
+              <button onClick={() => setPrecheckModal(null)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-xs tabular-nums">
+              <div className="p-2 rounded border ind-border ind-subtle">
+                <div className="ind-text-secondary">货物总数</div>
+                <div className="font-semibold text-sm">{precheckModal.totalQuantity} 件</div>
+              </div>
+              <div className="p-2 rounded border ind-border ind-subtle">
+                <div className="ind-text-secondary">总体积 / 估算箱数</div>
+                <div className="font-semibold text-sm">
+                  {precheckModal.totalVolumeM3.toFixed(2)} m³ · ≥{precheckModal.estimatedMinContainers}箱
+                </div>
+              </div>
+              <div className="p-2 rounded border ind-border ind-subtle">
+                <div className="ind-text-secondary">已知重量</div>
+                <div className="font-semibold text-sm">
+                  {precheckModal.knownWeightKg.toFixed(1)} kg
+                  {precheckModal.hasUnknownWeight ? ' (含未知)' : ''}
+                </div>
+              </div>
+            </div>
+
+            <div className="max-h-56 overflow-y-auto space-y-1.5 text-xs">
+              {precheckModal.issues.map((iss, idx) => (
+                <div
+                  key={idx}
+                  className={`p-2.5 rounded border ${
+                    iss.level === 'ERROR'
+                      ? 'border-red-500/40 bg-red-500/10 text-[#cf1322] dark:text-[#ff7875]'
+                      : iss.level === 'WARNING'
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                        : 'ind-border ind-subtle'
+                  }`}
+                >
+                  <span className="font-semibold mr-1.5">[{iss.level}] {iss.code}</span>
+                  <span>{iss.message}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => setPrecheckModal(null)}
+                className="h-9 px-4 rounded-md border ind-border text-sm cursor-pointer"
+              >
+                返回修改
+              </button>
+              <button
+                disabled={!precheckModal.pass}
+                onClick={() => void executeSolve()}
+                className="h-9 px-4 rounded-md bg-[#1677ff] hover:bg-[#4096ff] text-white text-sm font-medium disabled:opacity-40 cursor-pointer"
+                title={precheckModal.pass ? '忽略警告并继续求解' : '存在阻断性错误，请先修改订单'}
+              >
+                继续计算规划方案
+              </button>
+            </div>
+          </div>
         </div>
-      </aside>
+      )}
     </div>
   );
 }

@@ -8,9 +8,38 @@ export type SolveObjective = 'VOLUME' | 'VALUE';
 export type BudgetMode = 'TIME' | 'EVALUATIONS';
 export type ColorMode = 'TYPE' | 'LEVEL' | 'WEIGHT' | 'STEP' | 'GROUP' | 'STATUS';
 
+export type ThemeMode = 'light' | 'dark';
+export type ContainerDisplayMode = 'FRAME' | 'TRANSPARENT' | 'SOLID' | 'FLOOR_ONLY' | 'HIDDEN';
+export type CameraPreset = 'ISO' | 'DOOR' | 'INSIDE' | 'LEFT' | 'RIGHT' | 'TOP';
+export type CameraMode = 'FOLLOW' | 'FREE' | 'FIXED_DOOR' | 'FIXED_ISO';
+export type PathDisplayMode = 'OFF' | 'CURRENT' | 'BATCH';
+
 export type PlaybackMode = 'STOPPED' | 'PLAYING' | 'PAUSED';
 export type MotionState = 'IDLE' | 'ANIMATING' | 'SEEKING' | 'STEP_DONE' | 'FINISHED' | 'DISPOSED';
-export type CameraMode = 'FOLLOW' | 'FREE';
+export type ItemMotionPhase =
+  | 'WAITING'
+  | 'APPEARING'
+  | 'LIFTING'
+  | 'SLIDING'
+  | 'ARRIVING'
+  | 'CONFIRMING'
+  | 'DONE';
+
+export interface HoverInfo {
+  placement: Placement;
+  screenX: number;
+  screenY: number;
+}
+
+export interface BoxViewState {
+  completedStep: number;
+  selectedId: string | null;
+  cameraPosition?: [number, number, number];
+  cameraTarget?: [number, number, number];
+  clipX: number;
+  clipY: number;
+  clipZ: number;
+}
 
 export interface ContainerType {
   id: number;
@@ -178,86 +207,41 @@ export interface Plan {
   containerNo: number;
   container: ContainerType;
   rules: RuleConfig;
-  items?: OrderItem[];
-  summary: PlanSummary;
   placements: Placement[];
   issues: Issue[];
-}
-
-export interface SolveParams {
-  orderRevision?: number;
-  mode?: SolveMode;
-  objective?: SolveObjective;
-  maxContainers?: number;
-  budgetMode?: BudgetMode;
-  timeBudgetSec?: number;
-  maxEvaluations?: number;
-  seed?: string;
-  blockBuild?: boolean;
-  maxItemsPerStep?: number;
+  summary: PlanSummary;
 }
 
 export interface SolutionSet {
   id: number;
   orderId: number;
   orderRevision: number;
-  currentOrderRevision?: number;
-  taskId?: number | null;
-  name: string;
-  source: string;
   parentSetId?: number | null;
-  schemaVersion: string;
-  algorithmVersion: string;
+  sourceType: 'AUTO' | 'MANUAL' | 'IMPORTED';
+  algoVersion: string;
+  strategyName: string;
+  seed: number;
+  mode: SolveMode;
+  objective: SolveObjective;
+  resultStatus: 'FULL' | 'PARTIAL' | 'FAILED';
+  validationStatus: 'VALID' | 'INVALID' | 'UNVERIFIED';
+  fullyVerified: boolean;
+  allMustPlaced: boolean;
+  canAdopt: boolean;
+  adopted: boolean;
   containerCount: number;
-  totalPlaced: number;
-  totalUnplaced: number;
-  mustUnplaced: number;
-  totalUtilization: number;
+  placedCount: number;
+  unplacedCount: number;
+  mustUnplacedCount: number;
+  utilization: number;
   totalWeightKg: number;
   totalValue: number;
   errorCount: number;
   warningCount: number;
-  fullyVerified: boolean;
-  partialResult: boolean;
-  adopted: boolean;
-  outdated: boolean;
-  plans?: Plan[];
-  unplaced?: UnplacedItem[];
-  issues?: Issue[];
-  createdAt: string;
-}
-
-export interface TaskProgress {
-  taskId: number;
-  status?: string;
-  queuePosition?: number;
   elapsedMs: number;
-  generation: number;
-  evaluations: number;
-  bestUtilization: number;
-  placedCount: number;
-  containers: number;
-  setId?: number | null;
-  stopReason?: string;
-  errorMessage?: string;
-}
-
-export interface SolveTask {
-  id: number;
-  orderId: number;
-  orderRevision: number;
-  status: 'PENDING' | 'RUNNING' | 'CANCELING' | 'SUCCEEDED' | 'CANCELED' | 'FAILED';
-  algorithmVersion: string;
-  seed: string;
-  params: SolveParams;
-  progress: TaskProgress;
-  errorCode?: string;
-  errorMessage?: string;
-  stopReason?: string;
-  resultSetId?: number | null;
+  unplaced: UnplacedItem[];
+  plans?: Plan[];
   createdAt: string;
-  startedAt?: string | null;
-  finishedAt?: string | null;
 }
 
 export interface StepInfo {
@@ -279,12 +263,34 @@ export interface StepInfo {
   itemIds: string[];
 }
 
-export interface AuditLog {
-  id: number;
-  action: string;
-  entityType: string;
-  entityId: string;
-  detail?: Record<string, unknown>;
+export interface TaskProgress {
+  taskId: number;
+  orderId: number;
+  status: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELED' | 'INTERRUPTED';
+  progress: number;
+  stage: string;
+  bestUtilization: number;
+  bestPlacedCount: number;
+  elapsedMs: number;
+  errorMessage?: string;
+  solutionSetId?: number;
+}
+
+export interface SystemOverview {
+  dbPath: string;
+  dbSizeBytes: number;
+  containerCount: number;
+  orderCount: number;
+  solutionCount: number;
+  taskCount: number;
+  uptimeSeconds: number;
+  appVersion: string;
+  algoVersion: string;
+}
+
+export interface BackupInfo {
+  fileName: string;
+  sizeBytes: number;
   createdAt: string;
 }
 
@@ -305,5 +311,48 @@ export interface PrecheckResult {
   estimatedMinContainers: number;
   knownWeightKg: number;
   hasUnknownWeight: boolean;
-  issues: { code: string; level: string; itemCode?: string; message: string }[];
+  issues: Issue[];
+}
+
+export interface SolveParams {
+  mode: SolveMode;
+  objective: SolveObjective;
+  maxContainers: number;
+  budgetMode: BudgetMode;
+  timeBudgetMs?: number;
+  maxEvaluations?: number;
+  seed?: number;
+  strategyName?: string;
+}
+
+export interface SolveTask {
+  id: number;
+  orderId: number;
+  orderRevision: number;
+  status: TaskProgress['status'];
+  progress: number;
+  stage: string;
+  bestUtilization: number;
+  bestPlacedCount: number;
+  elapsedMs: number;
+  errorMessage?: string;
+  solutionSetId?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditLog {
+  id: number;
+  action: string;
+  entityType: string;
+  entityId: string;
+  summary?: string;
+  detail?: string;
+  createdAt: string;
+}
+
+export interface ImportParseResult {
+  items: OrderItem[];
+  errors: { row: number; field: string; message: string }[];
+  totalRows: number;
 }

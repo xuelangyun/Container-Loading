@@ -1,12 +1,21 @@
 import * as THREE from 'three';
 import type { ColorMode, Placement } from '../types';
 
-const TYPE_COLORS = [
-  '#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899',
-  '#06b6d4', '#f97316', '#84cc16', '#6366f1', '#14b8a6',
-];
+/** §12.4 色盲相对友好的基础调色板（按编码稳定分配，切箱不变） */
+export const CARGO_COLORS = [
+  '#0072B2',
+  '#E69F00',
+  '#009E73',
+  '#CC79A7',
+  '#56B4E9',
+  '#D55E00',
+  '#8B5CF6',
+  '#64748B',
+  '#14B8A6',
+  '#B45309',
+] as const;
 
-function hashString(str: string): number {
+export function hashString(str: string): number {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
     h ^= str.charCodeAt(i);
@@ -15,7 +24,12 @@ function hashString(str: string): number {
   return Math.abs(h);
 }
 
-/** §10.5 支持 6 种着色模式：TYPE / LEVEL / WEIGHT / STEP / GROUP / STATUS */
+/** 获取货物编码对应的稳定 CSS 颜色（供左侧货物卡片与 3D 实例共用） */
+export function getItemColorHex(itemCode: string): string {
+  return CARGO_COLORS[hashString(itemCode) % CARGO_COLORS.length];
+}
+
+/** §12.4 支持 6 种着色模式：TYPE / LEVEL / WEIGHT / STEP / GROUP / STATUS */
 export function colorForPlacement(
   p: Placement,
   mode: ColorMode,
@@ -25,34 +39,34 @@ export function colorForPlacement(
 ): THREE.Color {
   switch (mode) {
     case 'LEVEL':
-      if (p.levelTag === 'BOTTOM') return new THREE.Color('#2563eb');
-      if (p.levelTag === 'TOP') return new THREE.Color('#f59e0b');
-      return new THREE.Color('#10b981');
+      if (p.levelTag === 'BOTTOM') return new THREE.Color('#334E80');
+      if (p.levelTag === 'TOP') return new THREE.Color('#F59E0B');
+      return new THREE.Color('#0D9488');
     case 'WEIGHT': {
-      if (p.weightKg == null) return new THREE.Color('#94a3b8');
+      if (p.weightKg == null) return new THREE.Color('#94A3B8');
       const ratio = maxWeightKg > 0 ? Math.min(1, p.weightKg / maxWeightKg) : 0;
       const col = new THREE.Color();
-      col.setHSL((1 - ratio) * 0.58, 0.75, 0.48);
+      col.setHSL((1 - ratio) * 0.58, 0.72, 0.46);
       return col;
     }
     case 'STEP': {
       const ratio = maxStep > 1 ? (p.step - 1) / (maxStep - 1) : 0;
       const col = new THREE.Color();
-      col.setHSL(0.62 - ratio * 0.55, 0.72, 0.52);
+      col.setHSL(0.62 - ratio * 0.55, 0.72, 0.5);
       return col;
     }
     case 'GROUP': {
       const key = p.groupCode || 'DEFAULT';
-      return new THREE.Color(TYPE_COLORS[hashString(key) % TYPE_COLORS.length]);
+      return new THREE.Color(CARGO_COLORS[hashString(key) % CARGO_COLORS.length]);
     }
     case 'STATUS': {
       const st = statusMap?.get(p.id);
-      if (st === 'ERROR') return new THREE.Color('#ef4444');
-      if (st === 'WARNING') return new THREE.Color('#f59e0b');
-      return new THREE.Color('#22c55e');
+      if (st === 'ERROR') return new THREE.Color('#CF1322');
+      if (st === 'WARNING') return new THREE.Color('#FAAD14');
+      return new THREE.Color('#16A34A');
     }
     case 'TYPE':
     default:
-      return new THREE.Color(TYPE_COLORS[hashString(p.itemCode) % TYPE_COLORS.length]);
+      return new THREE.Color(getItemColorHex(p.itemCode));
   }
 }

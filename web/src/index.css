@@ -1,22 +1,128 @@
 @import "tailwindcss";
 
-@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
-html, body, #root {
+/* ==============================
+ * v2.3 全局设计变量：浅色工业风主题
+ * ============================== */
+:root {
+  --color-primary: #1677ff;
+  --color-primary-hover: #4096ff;
+  --color-primary-active: #0958d9;
+
+  --color-success: #16803d;
+  --color-warning: #ad6800;
+  --color-error: #cf1322;
+
+  --color-page-bg: #f3f5f8;
+  --color-panel-bg: #ffffff;
+  --color-panel-subtle: #f8fafc;
+  --color-scene-bg: #eef2f6;
+
+  --color-text-primary: #172033;
+  --color-text-secondary: #526176;
+  --color-text-disabled: #8c98a8;
+
+  --color-border: #dfe5ec;
+  --color-divider: #e8edf3;
+  --color-selected-bg: #e6f4ff;
+
+  --header-height: 56px;
+  --toolbar-height: 48px;
+  --left-panel-width: 300px;
+  --right-panel-width: 320px;
+  --playback-height: 136px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --transition-fast: 120ms;
+  --transition-normal: 200ms;
+  --transition-slow: 300ms;
+}
+
+/* ==============================
+ * v2.3 全局设计变量：深色工业风主题
+ * ============================== */
+[data-theme="dark"] {
+  --color-primary: #4096ff;
+  --color-primary-hover: #69b1ff;
+  --color-primary-active: #1677ff;
+
+  --color-success: #52c41a;
+  --color-warning: #faad14;
+  --color-error: #ff7875;
+
+  --color-page-bg: #10141b;
+  --color-panel-bg: #1b2330;
+  --color-panel-subtle: #151c27;
+  --color-scene-bg: #111827;
+
+  --color-text-primary: #f1f5f9;
+  --color-text-secondary: #a7b4c6;
+  --color-text-disabled: #69778b;
+
+  --color-border: #344153;
+  --color-divider: #2a3545;
+  --color-selected-bg: #173a63;
+}
+
+html,
+body,
+#root {
   height: 100%;
   margin: 0;
   padding: 0;
+  font-family: Inter, "Microsoft YaHei", "PingFang SC", "Noto Sans SC", Arial, sans-serif;
+  color: var(--color-text-primary);
+  background: var(--color-page-bg);
+  -webkit-font-smoothing: antialiased;
 }
 
-/* Custom sleek scrollbars */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 面板语义工具类 */
+.ind-panel {
+  background: var(--color-panel-bg);
+  border-color: var(--color-border);
+  color: var(--color-text-primary);
+}
+
+.ind-subtle {
+  background: var(--color-panel-subtle);
+  border-color: var(--color-divider);
+}
+
+.ind-border {
+  border-color: var(--color-border);
+}
+
+.ind-text-secondary {
+  color: var(--color-text-secondary);
+}
+
+/* 工业风细滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
+::-webkit-scrollbar-track {
+  background: transparent;
+}
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.4);
+  background: rgba(148, 163, 184, 0.35);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.7);
+  background: rgba(148, 163, 184, 0.65);
 }
