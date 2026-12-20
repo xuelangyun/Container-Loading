@@ -26,33 +26,51 @@ function drawFooter(ctx: CanvasRenderingContext2D, pageNo: number, totalPages: n
   ctx.fillStyle = '#64748b';
   ctx.font = `400 20px ${FONT_FAMILY}`;
   ctx.textAlign = 'left';
-  ctx.fillText('集装箱智能装箱系统 v2.3 · 装箱指导书', 64, PAGE_H - 38);
+  ctx.fillText('集装箱智能装箱系统 · 装箱指导书', 64, PAGE_H - 38);
   ctx.textAlign = 'right';
   ctx.fillText(`第 ${pageNo} / ${totalPages} 页`, PAGE_W - 64, PAGE_H - 38);
   ctx.textAlign = 'left';
 }
 
-function drawWrappedText(
-  ctx: CanvasRenderingContext2D,
+/** 按像素宽度将文本拆分为多行（支持显式换行符与长编号/中英文混排折行） */
+export function wrapTextLines(
   text: string,
+  maxWidth: number,
+  measureWidth: (s: string) => number,
+): string[] {
+  const safeMax = Math.max(40, maxWidth);
+  const paragraphs = String(text ?? '').split(/\r?\n/);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    if (para === '') {
+      lines.push('');
+      continue;
+    }
+    let line = '';
+    for (const ch of para) {
+      const test = line + ch;
+      if (measureWidth(test) > safeMax && line.length > 0) {
+        lines.push(line);
+        line = ch;
+      } else {
+        line = test;
+      }
+    }
+    if (line) lines.push(line);
+  }
+  return lines.length > 0 ? lines : [''];
+}
+
+function drawLines(
+  ctx: CanvasRenderingContext2D,
+  lines: string[],
   x: number,
   y: number,
-  maxWidth: number,
   lineHeight: number,
 ): number {
-  let line = '';
   let curY = y;
-  for (const ch of text) {
-    const test = line + ch;
-    if (ctx.measureText(test).width > maxWidth && line.length > 0) {
-      ctx.fillText(line, x, curY);
-      line = ch;
-      curY += lineHeight;
-    } else {
-      line = test;
-    }
-  }
-  if (line) {
+  for (const line of lines) {
     ctx.fillText(line, x, curY);
     curY += lineHeight;
   }
@@ -92,12 +110,11 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
   const stepsPerPage = 6;
   const stepPageCount = Math.max(1, Math.ceil(steps.length / stepsPerPage));
   const hasFourView = Boolean(fourViewDataUrl || currentViewDataUrl);
-  const totalPages = 1 + (hasFourView ? 1 : 0) + stepPageCount + 1;
+  const CONTENT_BOTTOM = PAGE_H - 104;
 
   const pages: HTMLCanvasElement[] = [];
-  let pageNo = 1;
 
-  // ========== 第 1 页：封面与方案总览 ==========
+  // ========== 第 1 页：封面与方案总览（支持长文本自动换行） ==========
   {
     const [canvas, ctx] = createPageCanvas();
     // 顶部色带
@@ -115,12 +132,12 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
     // 关键信息卡片
     const summaryRows: [string, string][] = [
       ['订单名称', orderName || `订单 #${solution?.orderId ?? '-'}`],
-      ['方案编号', solution ? `#${solution.id} (${solution.sourceType} / ${solution.strategyName})` : `Plan #${plan.planId}`],
+      ['方案编号', solution ? `#${solution.id} (${solution.name} / ${solution.source})` : `Plan #${plan.planId}`],
       ['箱型与箱号', `${plan.container.name} · 第 ${plan.containerNo} 箱`],
       ['内部尺寸 (长×宽×高)', `${plan.container.lengthMm} × ${plan.container.widthMm} × ${plan.container.heightMm} mm`],
       ['箱门净开口 (宽×高)', `${plan.container.doorWidthMm} × ${plan.container.doorHeightMm} mm`],
       ['本箱装入 / 总步骤', `${plan.summary.placedCount} 件 / ${steps.length} 步`],
-      ['整单装入 / 未装', `${solution?.placedCount ?? plan.summary.placedCount} 件 / ${unplaced.reduce((s, u) => s + u.quantity, 0)} 件`],
+      ['整单装入 / 未装', `${solution?.totalPlaced ?? plan.summary.placedCount} 件 / ${unplaced.reduce((s, u) => s + u.quantity, 0)} 件`],
       ['体积利用率', `${(plan.summary.utilization * 100).toFixed(2)}%`],
       ['本箱总重量 / 限重', `${plan.summary.totalWeightKg.toFixed(1)} kg / ${plan.container.maxWeightKg} kg`],
       [
@@ -137,51 +154,71 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
       ],
     ];
 
-    let y = 210;
-    ctx.strokeStyle = '#cbd5e1';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(64, y, PAGE_W - 128, summaryRows.length * 64);
+    const tableX = 64;
+    const tableW = PAGE_W - 128;
+    const valueX = 380;
+    const valueMaxW = tableX + tableW - valueX - 24;
+    const lineH = 30;
 
-    summaryRows.forEach(([k, v], idx) => {
-      const rowY = y + idx * 64;
+    ctx.font = `500 22px ${FONT_FAMILY}`;
+    const preparedRows = summaryRows.map(([k, v]) => {
+      const lines = wrapTextLines(v, valueMaxW, (s) => ctx.measureText(s).width);
+      const height = Math.max(58, lines.length * lineH + 26);
+      return { k, lines, height };
+    });
+
+    const tableTop = 200;
+    const totalTableH = preparedRows.reduce((acc, r) => acc + r.height, 0);
+
+    let rowY = tableTop;
+    preparedRows.forEach((row, idx) => {
       if (idx % 2 === 0) {
         ctx.fillStyle = '#f8fafc';
-        ctx.fillRect(65, rowY + 1, PAGE_W - 130, 62);
+        ctx.fillRect(tableX + 1, rowY + 1, tableW - 2, row.height - 2);
       }
       ctx.fillStyle = '#475569';
       ctx.font = `600 22px ${FONT_FAMILY}`;
-      ctx.fillText(k, 88, rowY + 40);
+      ctx.fillText(row.k, tableX + 24, rowY + 37);
 
       ctx.fillStyle = '#0f172a';
       ctx.font = `500 22px ${FONT_FAMILY}`;
-      ctx.fillText(v, 380, rowY + 40);
+      drawLines(ctx, row.lines, valueX, rowY + 37, lineH);
 
       if (idx > 0) {
         ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.moveTo(64, rowY);
-        ctx.lineTo(PAGE_W - 64, rowY);
+        ctx.moveTo(tableX, rowY);
+        ctx.lineTo(tableX + tableW, rowY);
         ctx.stroke();
       }
+      rowY += row.height;
     });
 
-    y += summaryRows.length * 64 + 42;
-    if (currentViewDataUrl) {
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(tableX, tableTop, tableW, totalTableH);
+
+    let y = tableTop + totalTableH + 36;
+    if (currentViewDataUrl && y + 180 < CONTENT_BOTTOM) {
       const img = await loadImage(currentViewDataUrl);
       if (img) {
         ctx.fillStyle = '#334155';
         ctx.font = `600 24px ${FONT_FAMILY}`;
         ctx.fillText('三维装载总览图', 64, y);
         y += 18;
+        const maxImgH = Math.max(120, Math.min(540, CONTENT_BOTTOM - y));
         const targetW = PAGE_W - 128;
-        const targetH = Math.min(540, Math.round((img.height / Math.max(1, img.width)) * targetW));
+        const rawH = Math.round((img.height / Math.max(1, img.width)) * targetW);
+        const targetH = Math.min(maxImgH, rawH);
+        const drawW = Math.min(targetW, Math.round((img.width / Math.max(1, img.height)) * targetH));
+        const drawX = 64 + Math.round((targetW - drawW) / 2);
         ctx.strokeStyle = '#cbd5e1';
         ctx.strokeRect(64, y, targetW, targetH);
-        ctx.drawImage(img, 64, y, targetW, targetH);
+        ctx.drawImage(img, drawX, y, drawW, targetH);
       }
     }
 
-    drawFooter(ctx, pageNo++, totalPages);
     pages.push(canvas);
   }
 
@@ -206,7 +243,6 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
     ctx.fillStyle = '#475569';
     ctx.font = `400 20px ${FONT_FAMILY}`;
     ctx.fillText('说明：坐标系原点位于箱内最深左侧底角 (0, 0, 0)，X 指向箱门，Y 指向右壁，Z 指向上方。', 64, PAGE_H - 110);
-    drawFooter(ctx, pageNo++, totalPages);
     pages.push(canvas);
   }
 
@@ -220,6 +256,7 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
     const slice = steps.slice(pIdx * stepsPerPage, (pIdx + 1) * stepsPerPage);
     let y = 132;
     const cardH = 236;
+    const cardMaxW = PAGE_W - 180;
 
     if (slice.length === 0) {
       ctx.fillStyle = '#64748b';
@@ -248,11 +285,12 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
         `装入 ${st.itemCode} × ${st.quantity} 件（横向 ${st.columns} 列，纵深 ${st.rows} 排）`,
         270,
         y + 40,
+        PAGE_W - 350,
       );
 
       ctx.fillStyle = '#334155';
       ctx.font = `400 20px ${FONT_FAMILY}`;
-      ctx.fillText(`朝向：${st.orientationDescription} (${st.orient})`, 92, y + 82);
+      ctx.fillText(`朝向：${st.orientationDescription} (${st.orient})`, 92, y + 82, cardMaxW);
 
       ctx.fillStyle = '#0f172a';
       ctx.font = `500 21px ${FONT_FAMILY}`;
@@ -260,97 +298,115 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
         `距箱门：${st.distanceDoorMm} mm   |   距左壁：${st.distanceLeftMm} mm   |   距右壁：${st.distanceRightMm} mm   |   距箱底：${st.distanceFloorMm} mm`,
         92,
         y + 122,
+        cardMaxW,
       );
 
       ctx.fillStyle = '#475569';
       ctx.font = `400 20px ${FONT_FAMILY}`;
       ctx.fillText(
-        `本步重量：${st.stepWeightKg == null ? '未知' : `${st.stepWeightKg} kg`}   |   件号：${st.itemIds.slice(0, 6).join(', ')}${st.itemIds.length > 6 ? ' ...' : ''}`,
+        `本步重量：${st.stepWeightKg == null ? '未知' : `${st.stepWeightKg} kg`}   |   件号：${st.itemIds.slice(0, 6).join(', ')}${st.itemIds.length > 6 ? ` ... 等 ${st.itemIds.length} 件` : ''}`,
         92,
         y + 160,
+        cardMaxW,
       );
 
       if (st.warnings.length > 0) {
         ctx.fillStyle = '#b45309';
         ctx.font = `600 19px ${FONT_FAMILY}`;
-        ctx.fillText(`注意事项：${st.warnings.join('；')}`, 92, y + 198);
+        ctx.fillText(`注意事项：${st.warnings.join('；')}`, 92, y + 198, cardMaxW);
       }
 
       y += cardH;
     }
 
-    drawFooter(ctx, pageNo++, totalPages);
     pages.push(canvas);
   }
 
-  // ========== 末页：未装清单与校验问题 ==========
+  // ========== 末段：未装清单与校验明细（无截断、自动跨页续排） ==========
   {
-    const [canvas, ctx] = createPageCanvas();
-    ctx.fillStyle = '#0f172a';
-    ctx.font = `700 32px ${FONT_FAMILY}`;
-    ctx.fillText('未装货物清单与校验明细', 64, 92);
-
+    let [canvas, ctx] = createPageCanvas();
+    const drawTailHeader = (c: CanvasRenderingContext2D, continuation: boolean) => {
+      c.fillStyle = '#0f172a';
+      c.font = `700 32px ${FONT_FAMILY}`;
+      c.fillText(continuation ? '未装货物清单与校验明细（续）' : '未装货物清单与校验明细', 64, 92);
+    };
+    drawTailHeader(ctx, false);
     let y = 148;
-    ctx.fillStyle = '#1e293b';
-    ctx.font = `600 24px ${FONT_FAMILY}`;
-    ctx.fillText(`一、未装货物清单（共 ${unplaced.reduce((s, u) => s + u.quantity, 0)} 件）`, 64, y);
-    y += 38;
+
+    const ensureSpace = (neededH: number) => {
+      if (y + neededH > CONTENT_BOTTOM) {
+        pages.push(canvas);
+        [canvas, ctx] = createPageCanvas();
+        drawTailHeader(ctx, true);
+        y = 148;
+      }
+    };
+
+    const drawSectionTitle = (title: string) => {
+      ensureSpace(72);
+      ctx.fillStyle = '#1e293b';
+      ctx.font = `600 24px ${FONT_FAMILY}`;
+      ctx.fillText(title, 64, y);
+      y += 38;
+    };
+
+    drawSectionTitle(`一、未装货物清单（共 ${unplaced.reduce((s, u) => s + u.quantity, 0)} 件 / ${unplaced.length} 条）`);
 
     if (unplaced.length === 0) {
+      ensureSpace(48);
       ctx.fillStyle = '#16803d';
       ctx.font = `500 22px ${FONT_FAMILY}`;
       ctx.fillText('✓ 订单内所有货物均已装入集装箱。', 80, y);
       y += 48;
     } else {
-      for (const u of unplaced.slice(0, 14)) {
-        ctx.fillStyle = u.priority === 'MUST' ? '#cf1322' : '#0f172a';
+      const itemLineH = 30;
+      for (let i = 0; i < unplaced.length; i++) {
+        const u = unplaced[i];
         ctx.font = `600 20px ${FONT_FAMILY}`;
         const tag = u.priority === 'MUST' ? '[必装未装] ' : '';
-        y = drawWrappedText(
-          ctx,
-          `${tag}${u.itemCode} ${u.itemName} × ${u.quantity} 件 — ${u.reasonMessage || u.reasonCode}`,
-          80,
-          y,
-          PAGE_W - 160,
-          32,
-        );
-        y += 8;
+        const text = `${i + 1}. ${tag}${u.itemCode} ${u.itemName} × ${u.quantity} 件 — ${u.reasonMessage || u.reasonCode}`;
+        const lines = wrapTextLines(text, PAGE_W - 160, (s) => ctx.measureText(s).width);
+        ensureSpace(lines.length * itemLineH + 10);
+        ctx.fillStyle = u.priority === 'MUST' ? '#cf1322' : '#0f172a';
+        ctx.font = `600 20px ${FONT_FAMILY}`;
+        y = drawLines(ctx, lines, 80, y, itemLineH) + 8;
       }
     }
 
-    y += 28;
-    ctx.fillStyle = '#1e293b';
-    ctx.font = `600 24px ${FONT_FAMILY}`;
-    ctx.fillText(`二、物理与业务约束校验明细（共 ${plan.issues.length} 项）`, 64, y);
-    y += 38;
+    y += 22;
+    drawSectionTitle(`二、物理与业务约束校验明细（共 ${plan.issues.length} 项）`);
 
     if (plan.issues.length === 0) {
+      ensureSpace(48);
       ctx.fillStyle = '#16803d';
       ctx.font = `500 22px ${FONT_FAMILY}`;
       ctx.fillText('✓ 所有 E01–E14 物理与业务约束均校验通过。', 80, y);
     } else {
-      for (const iss of plan.issues.slice(0, 14)) {
+      const issLineH = 30;
+      for (let i = 0; i < plan.issues.length; i++) {
+        const iss = plan.issues[i];
+        ctx.font = `500 20px ${FONT_FAMILY}`;
+        const idsSuffix = iss.itemIds?.length ? `（涉及：${iss.itemIds.join(', ')}）` : '';
+        const text = `${i + 1}. [${iss.level}] ${iss.code}：${iss.message}${idsSuffix}`;
+        const lines = wrapTextLines(text, PAGE_W - 160, (s) => ctx.measureText(s).width);
+        ensureSpace(lines.length * issLineH + 8);
         ctx.fillStyle = iss.level === 'ERROR' ? '#cf1322' : '#b45309';
         ctx.font = `500 20px ${FONT_FAMILY}`;
-        y = drawWrappedText(
-          ctx,
-          `[${iss.level}] ${iss.code}：${iss.message}`,
-          80,
-          y,
-          PAGE_W - 160,
-          32,
-        );
-        y += 6;
+        y = drawLines(ctx, lines, 80, y, issLineH) + 6;
       }
     }
 
-    drawFooter(ctx, pageNo++, totalPages);
     pages.push(canvas);
   }
 
-  // 汇总写入 A4 PDF
+  // 统一回填精确总页码并写入 A4 PDF
+  const totalPages = pages.length;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   pages.forEach((canvas, idx) => {
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      drawFooter(ctx, idx + 1, totalPages);
+    }
     if (idx > 0) doc.addPage();
     const imgData = canvas.toDataURL('image/jpeg', 0.92);
     doc.addImage(imgData, 'JPEG', 0, 0, 210, 297);

@@ -340,3 +340,57 @@ func TestSolverCancelPreservesValidResult(t *testing.T) {
 		t.Fatalf("unexpected cancel result: valid=%v stop=%s partial=%v placed=%d", res.Report.Valid, res.StopReason, res.PartialResult, res.TotalPlaced)
 	}
 }
+
+func TestSolverStopReasonsAndGuards(t *testing.T) {
+	c := model.ContainerType{
+		Name: "TEST", LengthMm: 2000, WidthMm: 1000, HeightMm: 1000,
+		DoorWidthMm: 1000, DoorHeightMm: 1000, MaxWeightKg: 1000, LoadingMode: "DOOR",
+	}
+	// 1. 全部装完应返回 COMPLETED（禁止无证明输出 OPTIMAL）
+	itemsFit := []model.OrderItem{
+		{Code: "A", Name: "BoxA", LengthMm: 1000, WidthMm: 1000, HeightMm: 500, Quantity: 4, WeightKg: f64ptr(10), LevelTag: model.LevelAny, Orientations: []model.Orientation{model.OrientXYZ}, Priority: model.PriorityNormal},
+	}
+	resFit, err := Solve(context.Background(), SolveRequest{
+		Container: c, Rules: model.DefaultRuleConfig(), Items: itemsFit,
+		Params: model.SolveParams{Mode: "SINGLE", Objective: "VOLUME", MaxContainers: 1, BudgetMode: "EVALUATIONS", MaxEvaluations: 10, Seed: "42", BlockBuild: true},
+	})
+	if err != nil {
+		t.Fatalf("fit solve failed: %v", err)
+	}
+	if resFit.StopReason != "COMPLETED" {
+		t.Fatalf("expected StopReason=COMPLETED, got %s", resFit.StopReason)
+	}
+
+	// 2. 达到评估次数上限应返回 EVALUATION_LIMIT（而非 MAX_EVALUATIONS）
+	itemsMany := []model.OrderItem{
+		{Code: "B", Name: "BoxB", LengthMm: 700, WidthMm: 600, HeightMm: 500, Quantity: 20, WeightKg: f64ptr(10), LevelTag: model.LevelAny, Orientations: []model.Orientation{model.OrientXYZ, model.OrientYXZ}, Priority: model.PriorityNormal},
+	}
+	resLim, err := Solve(context.Background(), SolveRequest{
+		Container: c, Rules: model.DefaultRuleConfig(), Items: itemsMany,
+		Params: model.SolveParams{Mode: "SINGLE", Objective: "VOLUME", MaxContainers: 1, BudgetMode: "EVALUATIONS", MaxEvaluations: 3, Seed: "42", BlockBuild: false},
+	})
+	if err != nil {
+		t.Fatalf("eval limit solve failed: %v", err)
+	}
+	if resLim.StopReason != "EVALUATION_LIMIT" {
+		t.Fatalf("expected StopReason=EVALUATION_LIMIT, got %s", resLim.StopReason)
+	}
+
+	// 3. loadingMode=TOP 必须拒绝
+	cTop := c
+	cTop.LoadingMode = "TOP"
+	if _, err := Solve(context.Background(), SolveRequest{
+		Container: cTop, Rules: model.DefaultRuleConfig(), Items: itemsFit,
+		Params: model.SolveParams{Mode: "SINGLE", Objective: "VOLUME", MaxContainers: 1, BudgetMode: "EVALUATIONS", MaxEvaluations: 5},
+	}); err == nil {
+		t.Fatalf("expected error for loadingMode=TOP")
+	}
+
+	// 4. VALUE 模式缺少货物价值必须拒绝
+	if _, err := Solve(context.Background(), SolveRequest{
+		Container: c, Rules: model.DefaultRuleConfig(), Items: itemsFit,
+		Params: model.SolveParams{Mode: "SINGLE", Objective: "VALUE", MaxContainers: 1, BudgetMode: "EVALUATIONS", MaxEvaluations: 5},
+	}); err == nil {
+		t.Fatalf("expected error for VALUE mode with missing item value")
+	}
+}

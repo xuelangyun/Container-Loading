@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -82,10 +83,20 @@ func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+func isUnsupportedLoadingMode(mode string) bool {
+	return strings.EqualFold(strings.TrimSpace(mode), "TOP")
+}
+
 func (s *Server) handleCreateContainer(w http.ResponseWriter, r *http.Request) {
 	var c model.ContainerType
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "请求体 JSON 解析失败", nil)
+		return
+	}
+	if isUnsupportedLoadingMode(c.LoadingMode) {
+		writeError(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FEATURE", "当前版本暂不支持顶部吊入(TOP)装载方式", []fieldError{
+			{Field: "loadingMode", Reason: "P0 阶段仅支持 DOOR 装载方式"},
+		})
 		return
 	}
 	if errs := validateContainerInput(c); len(errs) > 0 {
@@ -109,6 +120,12 @@ func (s *Server) handleUpdateContainer(w http.ResponseWriter, r *http.Request) {
 	var c model.ContainerType
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "请求体 JSON 解析失败", nil)
+		return
+	}
+	if isUnsupportedLoadingMode(c.LoadingMode) {
+		writeError(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FEATURE", "当前版本暂不支持顶部吊入(TOP)装载方式", []fieldError{
+			{Field: "loadingMode", Reason: "P0 阶段仅支持 DOOR 装载方式"},
+		})
 		return
 	}
 	if errs := validateContainerInput(c); len(errs) > 0 {
@@ -165,6 +182,9 @@ func validateContainerInput(c model.ContainerType) []fieldError {
 	}
 	if c.MaxWeightKg <= 0 {
 		errs = append(errs, fieldError{Field: "maxWeightKg", Reason: "最大载重必须大于 0"})
+	}
+	if lm := strings.TrimSpace(c.LoadingMode); lm != "" && !strings.EqualFold(lm, "DOOR") {
+		errs = append(errs, fieldError{Field: "loadingMode", Reason: "仅支持 DOOR 装载方式"})
 	}
 	return errs
 }
@@ -338,18 +358,31 @@ func (s *Server) handleUpdateOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "无效的订单 ID", nil)
 		return
 	}
-	var o model.Order
-	if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+	var req struct {
+		model.Order
+		OrderRevision int `json:"orderRevision"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "订单 JSON 解析失败", nil)
 		return
 	}
-	if errs := validateOrderInput(o); len(errs) > 0 {
+	if req.OrderRevision > 0 {
+		req.Order.Revision = req.OrderRevision
+	}
+	if errs := validateOrderInput(req.Order); len(errs) > 0 {
 		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "订单参数校验失败", errs)
 		return
 	}
-	updated, err := s.Store.UpdateOrder(id, o)
+	updated, err := s.Store.UpdateOrder(id, req.Order)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "订单不存在", nil)
+		return
+	}
+	var revErr *repository.OrderRevisionConflictError
+	if errors.As(err, &revErr) {
+		writeError(w, r, http.StatusConflict, "ORDER_REVISION_CONFLICT", "订单已被修改，请刷新后重试", []fieldError{
+			{Field: "orderRevision", Reason: fmt.Sprintf("提交版本为 %d，当前版本为 %d", revErr.Expected, revErr.Current)},
+		})
 		return
 	}
 	if err != nil {
@@ -471,14 +504,50 @@ func (s *Server) handleSubmitSolve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_CONTAINER", "订单关联箱型不存在", nil)
 		return
 	}
+	if isUnsupportedLoadingMode(container.LoadingMode) {
+		writeError(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FEATURE", "当前版本暂不支持顶部吊入(TOP)装载方式", []fieldError{
+			{Field: "loadingMode", Reason: "P0 阶段仅支持 DOOR 装载方式"},
+		})
+		return
+	}
 	rs, err := s.Store.GetDefaultRuleSet()
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
 		return
 	}
 
-	var params model.SolveParams
-	_ = json.NewDecoder(r.Body).Decode(&params)
+	params := model.SolveParams{
+		BlockBuild: s.Cfg.Solver.BlockBuild,
+	}
+	if err := json.NewDecoder(r.Body).Decode(&params); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "求解参数 JSON 解析失败", nil)
+		return
+	}
+	if params.OrderRevision > 0 && params.OrderRevision != order.Revision {
+		writeError(w, r, http.StatusConflict, "ORDER_REVISION_CONFLICT", "订单已被修改，请刷新后重试", []fieldError{
+			{Field: "orderRevision", Reason: fmt.Sprintf("提交版本为 %d，当前版本为 %d", params.OrderRevision, order.Revision)},
+		})
+		return
+	}
+	effObjective := params.Objective
+	if effObjective == "" {
+		effObjective = order.Objective
+	}
+	if strings.EqualFold(effObjective, "VALUE") {
+		var missing []fieldError
+		for idx, it := range order.Items {
+			if it.Quantity > 0 && it.Value == nil && it.ValueMinor == nil {
+				missing = append(missing, fieldError{
+					Field:  fmt.Sprintf("items[%d].value", idx),
+					Reason: fmt.Sprintf("货物 %s 缺少单件价值", it.Code),
+				})
+			}
+		}
+		if len(missing) > 0 {
+			writeError(w, r, http.StatusUnprocessableEntity, "MISSING_ITEM_VALUE", "价值优先模式下所有货物必须填写价值", missing)
+			return
+		}
+	}
 
 	t, err := s.Tasks.Submit(order, container, rs.Config, params)
 	if err != nil {
@@ -626,6 +695,12 @@ func (s *Server) handleValidatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "校验请求解析失败", nil)
 		return
 	}
+	if isUnsupportedLoadingMode(req.Container.LoadingMode) {
+		writeError(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FEATURE", "当前版本暂不支持顶部吊入(TOP)装载方式", []fieldError{
+			{Field: "container.loadingMode", Reason: "P0 阶段仅支持 DOOR 装载方式"},
+		})
+		return
+	}
 	rep := validator.ValidatePlan(req.Container, req.Rules, req.Placements, req.Items)
 	writeJSON(w, http.StatusOK, rep)
 }
@@ -639,6 +714,12 @@ func (s *Server) handleValidatePlacement(w http.ResponseWriter, r *http.Request)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "候选校验请求解析失败", nil)
+		return
+	}
+	if isUnsupportedLoadingMode(req.Container.LoadingMode) {
+		writeError(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FEATURE", "当前版本暂不支持顶部吊入(TOP)装载方式", []fieldError{
+			{Field: "container.loadingMode", Reason: "P0 阶段仅支持 DOOR 装载方式"},
+		})
 		return
 	}
 	all := append(append([]model.Placement(nil), req.Existing...), req.Candidate)
@@ -686,10 +767,16 @@ func (s *Server) handleDeleteSolution(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_ID", "无效的方案组 ID", nil)
 		return
 	}
-	if err := s.Store.DeleteSolutionSet(id); errors.Is(err, repository.ErrNotFound) {
+	err = s.Store.DeleteSolutionSet(id)
+	if errors.Is(err, repository.ErrNotFound) {
 		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "方案组不存在", nil)
 		return
-	} else if err != nil {
+	}
+	if errors.Is(err, repository.ErrAdoptedProtected) {
+		writeError(w, r, http.StatusConflict, "ADOPTED_SOLUTION_PROTECTED", "已采用方案禁止直接删除，请先取消采用", nil)
+		return
+	}
+	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
 		return
 	}

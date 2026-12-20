@@ -172,17 +172,27 @@ func (s *Store) UpdateOrder(id int64, o model.Order) (*model.Order, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var currentRev int
+	if err := tx.QueryRow(`SELECT revision FROM orders WHERE id=?`, id).Scan(&currentRev); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	if o.Revision > 0 && o.Revision != currentRev {
+		return nil, &OrderRevisionConflictError{Expected: o.Revision, Current: currentRev}
+	}
+
 	res, err := tx.Exec(`
 		UPDATE orders
 		SET name=?, container_type_id=?, mode=?, objective=?, max_containers=?, revision=revision+1, remark=?, updated_at=?
-		WHERE id=?`,
-		o.Name, o.ContainerTypeID, o.Mode, o.Objective, o.MaxContainers, o.Remark, now, id,
+		WHERE id=? AND revision=?`,
+		o.Name, o.ContainerTypeID, o.Mode, o.Objective, o.MaxContainers, o.Remark, now, id, currentRev,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrNotFound
+		return nil, &OrderRevisionConflictError{Expected: currentRev, Current: currentRev + 1}
 	}
 
 	if o.Items != nil {

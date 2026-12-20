@@ -390,6 +390,7 @@ func (s *Store) ListSolutionSets(orderID int64) ([]model.SolutionSet, error) {
 		ss.PartialResult = pr == 1
 		ss.Adopted = adopted == 1
 		ss.Outdated = ss.OrderRevision < ss.CurrentOrderRev
+		ss.CanAdopt = ss.ErrorCount == 0 && ss.MustUnplaced == 0 && !ss.Outdated
 		out = append(out, ss)
 	}
 	return out, rows.Err()
@@ -446,6 +447,7 @@ func (s *Store) GetSolutionSet(setID int64) (*model.SolutionSet, error) {
 	ss.PartialResult = pr == 1
 	ss.Adopted = adopted == 1
 	ss.Outdated = ss.OrderRevision < ss.CurrentOrderRev
+	ss.CanAdopt = ss.ErrorCount == 0 && ss.MustUnplaced == 0 && !ss.Outdated
 
 	// 加载 plans
 	pRows, err := s.Reader.Query(`
@@ -615,12 +617,31 @@ func (s *Store) listIssues(setID, planID int64) ([]model.Issue, error) {
 }
 
 func (s *Store) DeleteSolutionSet(setID int64) error {
-	res, err := s.Writer.Exec(`DELETE FROM solution_sets WHERE id=?`, setID)
+	tx, err := s.Writer.Begin()
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM solution_sets WHERE id=?`, setID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
 		return ErrNotFound
+	}
+	var adopted int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM order_adoptions WHERE set_id=?`, setID).Scan(&adopted); err != nil {
+		return err
+	}
+	if adopted > 0 {
+		return ErrAdoptedProtected
+	}
+	if _, err := tx.Exec(`DELETE FROM solution_sets WHERE id=?`, setID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.AddAuditLog("DELETE_SOLUTION", "solution_set", formatID(setID), nil)
 	return nil

@@ -476,6 +476,7 @@ type SolutionSet struct {
 	PartialResult    bool           `json:"partialResult"`
 	Adopted          bool           `json:"adopted"`
 	Outdated         bool           `json:"outdated"`
+	CanAdopt         bool           `json:"canAdopt"`
 	Plans            []Plan         `json:"plans,omitempty"`
 	Unplaced         []UnplacedItem `json:"unplaced,omitempty"`
 	Issues           []Issue        `json:"issues,omitempty"`

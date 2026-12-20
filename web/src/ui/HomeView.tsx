@@ -36,7 +36,9 @@ export function HomeView() {
   const adoptedCount = orders.filter((o) => o.status === 'ADOPTED').length;
   const solvedCount = orders.filter((o) => o.status === 'SOLVED' || o.status === 'ADOPTED').length;
   const draftCount = orders.filter((o) => o.status === 'DRAFT').length;
-  const runningCount = recentTasks.filter((t) => t.status === 'RUNNING' || t.status === 'PENDING').length;
+  const runningCount = recentTasks.filter(
+    (t) => t.status === 'RUNNING' || t.status === 'PENDING' || t.status === 'CANCELING',
+  ).length;
 
   const openOrderInWorkbench = (order: Order) => {
     setCurrentOrderId(order.id);
@@ -233,10 +235,10 @@ export function HomeView() {
                       </span>
                     </div>
                     <div className="flex items-center gap-4 tabular-nums ind-text-secondary shrink-0">
-                      <span>利用率 {(t.bestUtilization * 100).toFixed(1)}%</span>
-                      <span>已装 {t.bestPlacedCount} 件</span>
-                      <span>{(t.elapsedMs / 1000).toFixed(2)}s</span>
-                      <span className="font-medium text-slate-700 dark:text-slate-200">{t.status}</span>
+                      <span>利用率 {((t.progress?.bestUtilization ?? 0) * 100).toFixed(1)}%</span>
+                      <span>已装 {t.progress?.placedCount ?? 0} 件</span>
+                      <span>{((t.progress?.elapsedMs ?? 0) / 1000).toFixed(2)}s</span>
+                      <span className="font-medium text-[var(--color-text-primary)]">{t.status}</span>
                     </div>
                   </div>
                 );

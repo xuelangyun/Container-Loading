@@ -10,9 +10,25 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("record not found")
-	ErrBuiltinProtected = errors.New("builtin container type cannot be deleted")
+	ErrNotFound              = errors.New("record not found")
+	ErrBuiltinProtected      = errors.New("builtin container type cannot be deleted")
+	ErrAdoptedProtected      = errors.New("adopted solution cannot be deleted")
+	ErrOrderRevisionConflict = errors.New("order revision conflict")
 )
+
+// OrderRevisionConflictError 表示订单乐观锁版本冲突（§10.4）。
+type OrderRevisionConflictError struct {
+	Expected int
+	Current  int
+}
+
+func (e *OrderRevisionConflictError) Error() string {
+	return fmt.Sprintf("订单版本冲突：提交版本为 %d，当前版本为 %d", e.Expected, e.Current)
+}
+
+func (e *OrderRevisionConflictError) Is(target error) bool {
+	return target == ErrOrderRevisionConflict
+}
 
 // ==================== 箱型管理 ====================
 

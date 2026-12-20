@@ -159,10 +159,21 @@ export function buildPlanDxfString(plan: Plan, placements?: Placement[]): string
     '0', 'ENDSEC',
   );
 
-  // TABLES（图层表）
+  // TABLES（先定义 LTYPE 线型表，再定义 LAYER 图层表，确保严格 R12 CAD 兼容）
   out.push(
     '0', 'SECTION',
     '2', 'TABLES',
+    '0', 'TABLE',
+    '2', 'LTYPE',
+    '70', '1',
+    '0', 'LTYPE',
+    '2', 'CONTINUOUS',
+    '70', '0',
+    '3', 'Solid line',
+    '72', '65',
+    '73', '0',
+    '40', '0.0',
+    '0', 'ENDTAB',
     '0', 'TABLE',
     '2', 'LAYER',
     '70', '7',

@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,6 +16,7 @@ import { useAppStore } from '../store/useAppStore';
 import {
   ALL_ORIENTATIONS,
   type CargoTemplate,
+  type ImportMode,
   type LevelTag,
   type Order,
   type OrderItem,
@@ -27,6 +27,7 @@ import {
   type SolveObjective,
 } from '../types';
 import { downloadCargoCsvTemplate } from '../utils/csvTemplate';
+import { CargoImportDialog } from './CargoImportDialog';
 
 function emptyItem(index: number): OrderItem {
   return {
@@ -47,21 +48,6 @@ function emptyItem(index: number): OrderItem {
   };
 }
 
-function parseOrientations(raw: string): Orientation[] {
-  const valid = new Set<string>(ALL_ORIENTATIONS);
-  const parts = raw
-    .split(/[|,;\s]+/)
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => valid.has(s)) as Orientation[];
-  return parts.length > 0 ? Array.from(new Set(parts)) : ['xyz', 'yxz'];
-}
-
-function parseOptionalNumber(raw: string | undefined): number | null {
-  if (!raw || raw.trim() === '') return null;
-  const n = Number(raw.trim());
-  return Number.isFinite(n) ? n : null;
-}
-
 export function OrderManagerView() {
   const {
     containers,
@@ -80,6 +66,7 @@ export function OrderManagerView() {
   const [saving, setSaving] = useState(false);
   const [precheck, setPrecheck] = useState<PrecheckResult | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [showImportDialog, setShowImportDialog] = useState(false);
 
   useEffect(() => {
     void api.listTemplates().then(setTemplates).catch(() => {});
@@ -157,6 +144,7 @@ export function OrderManagerView() {
         mode: editing.mode,
         objective: editing.objective,
         maxContainers: editing.mode === 'SINGLE' ? 1 : Math.max(1, editing.maxContainers || 1),
+        revision: isNew ? undefined : editing.revision,
         remark: editing.remark,
         items: editing.items,
       };
@@ -249,91 +237,18 @@ export function OrderManagerView() {
     setEditing({ ...editing, items: [...(editing.items ?? []), item] });
   };
 
-  const handleFileImport = async (file: File) => {
+  const handleImportConfirm = (
+    finalItems: OrderItem[],
+    meta: { mode: ImportMode; importedRows: number; mergedCount: number },
+  ) => {
     if (!editing) return;
-    const isExcel = /\.xlsx?$/i.test(file.name);
-    const records: Record<string, string>[] = [];
-
-    if (isExcel) {
-      try {
-        const buf = await file.arrayBuffer();
-        const wb = XLSX.read(buf, { type: 'array' });
-        const sheetName = wb.SheetNames[0];
-        if (!sheetName) {
-          showMsg('err', 'Excel 文件中没有工作表');
-          return;
-        }
-        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], {
-          defval: '',
-        });
-        for (const r of rawRows) {
-          const norm: Record<string, string> = {};
-          for (const [k, v] of Object.entries(r)) {
-            norm[k.trim().toLowerCase()] = String(v ?? '').trim();
-          }
-          records.push(norm);
-        }
-      } catch (e: unknown) {
-        showMsg('err', e instanceof Error ? `Excel 解析失败：${e.message}` : 'Excel 解析失败');
-        return;
-      }
-    } else {
-      const text = (await file.text()).replace(/^\uFEFF/, '');
-      const lines = text
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      if (lines.length < 2) {
-        showMsg('err', 'CSV 文件内容为空或缺少数据行');
-        return;
-      }
-      const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
-      for (let i = 1; i < lines.length; i++) {
-        const row = lines[i].split(',');
-        const norm: Record<string, string> = {};
-        headers.forEach((h, idx) => {
-          norm[h] = (row[idx] ?? '').trim();
-        });
-        records.push(norm);
-      }
-    }
-
-    const imported: OrderItem[] = [];
-    records.forEach((rec, i) => {
-      const code = rec['code'] || rec['编码'] || `IMP-${i + 1}`;
-      const lengthMm = Math.max(0, Math.round(Number(rec['lengthmm'] || rec['长(mm)'] || rec['长']) || 0));
-      const widthMm = Math.max(0, Math.round(Number(rec['widthmm'] || rec['宽(mm)'] || rec['宽']) || 0));
-      const heightMm = Math.max(0, Math.round(Number(rec['heightmm'] || rec['高(mm)'] || rec['高']) || 0));
-      const quantity = Math.max(1, Math.round(Number(rec['quantity'] || rec['数量']) || 1));
-      if (!lengthMm || !widthMm || !heightMm) return;
-      const lvlRaw = (rec['leveltag'] || rec['堆叠标签'] || 'ANY').toUpperCase();
-      const levelTag: LevelTag = lvlRaw === 'TOP' || lvlRaw === 'BOTTOM' ? lvlRaw : 'ANY';
-      const prioRaw = (rec['priority'] || rec['优先级'] || 'NORMAL').toUpperCase();
-      const priority: Priority = prioRaw === 'MUST' ? 'MUST' : 'NORMAL';
-      imported.push({
-        code,
-        name: rec['name'] || rec['名称'] || code,
-        lengthMm,
-        widthMm,
-        heightMm,
-        quantity,
-        weightKg: parseOptionalNumber(rec['weightkg'] || rec['单重(kg)'] || rec['单重']),
-        maxLoadKg: parseOptionalNumber(rec['maxloadkg'] || rec['承压(kg)'] || rec['承压']),
-        value: parseOptionalNumber(rec['value'] || rec['货值']),
-        levelTag,
-        orientations: parseOrientations(rec['orientations'] || rec['允许姿态'] || 'xyz|yxz'),
-        priority,
-        groupCode: rec['groupcode'] || rec['分组'] || '',
-        unloadSeq: Math.max(0, Math.round(Number(rec['unloadseq'] || rec['卸货序']) || 0)),
-      });
-    });
-
-    if (imported.length === 0) {
-      showMsg('err', '未解析到有效货物行，请对照模板检查列名（code/lengthMm/widthMm/heightMm/quantity）');
-      return;
-    }
-    setEditing({ ...editing, items: [...(editing.items ?? []), ...imported] });
-    showMsg('ok', `已从 ${isExcel ? 'Excel' : 'CSV'} 导入 ${imported.length} 条货物记录（请点击保存生效）`);
+    setEditing({ ...editing, items: finalItems });
+    const modeLabel = meta.mode === 'REPLACE' ? '替换' : '追加';
+    const mergeNote = meta.mergedCount > 0 ? `，自动合并 ${meta.mergedCount} 组同编码货物` : '';
+    showMsg(
+      'ok',
+      `已通过${modeLabel}方式导入 ${meta.importedRows} 行有效数据（当前共 ${finalItems.length} 种货物${mergeNote}，请点击「保存订单」生效）`,
+    );
   };
 
   const statusBadge = (status: Order['status']) => {
@@ -655,19 +570,13 @@ export function OrderManagerView() {
                   >
                     <Download className="w-3.5 h-3.5" /> CSV 模板
                   </button>
-                  <label className="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-50 text-slate-700 flex items-center gap-1 cursor-pointer">
+                  <button
+                    type="button"
+                    onClick={() => setShowImportDialog(true)}
+                    className="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-50 text-slate-700 flex items-center gap-1 cursor-pointer"
+                  >
                     <Upload className="w-3.5 h-3.5" /> 导入 CSV / Excel
-                    <input
-                      type="file"
-                      accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) void handleFileImport(f);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
+                  </button>
                   <button
                     onClick={() =>
                       setEditing({
@@ -873,6 +782,13 @@ export function OrderManagerView() {
           </div>
         )}
       </section>
+
+      <CargoImportDialog
+        open={showImportDialog && editing !== null}
+        existingItems={editing?.items ?? []}
+        onClose={() => setShowImportDialog(false)}
+        onConfirm={handleImportConfirm}
+      />
     </div>
   );
 }

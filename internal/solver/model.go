@@ -36,7 +36,7 @@ type SolveResult struct {
 	Plans           []model.Plan
 	Unplaced        []model.UnplacedItem
 	Report          model.ValidationReport
-	StopReason      string // OPTIMAL | TIME_LIMIT | MAX_EVALUATIONS | STAGNATION | CANCELED
+	StopReason      string // COMPLETED | TIME_LIMIT | EVALUATION_LIMIT | STAGNATION | CANCELED
 	PartialResult   bool
 	Generations     int
 	Evaluations     int

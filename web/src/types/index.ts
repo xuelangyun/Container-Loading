@@ -212,35 +212,37 @@ export interface Plan {
   summary: PlanSummary;
 }
 
+export type SolutionSource = 'SOLVER' | 'IMPORT' | 'DERIVED' | 'MANUAL';
+
 export interface SolutionSet {
   id: number;
   orderId: number;
   orderRevision: number;
+  currentOrderRevision?: number;
+  taskId?: number | null;
+  name: string;
+  source: SolutionSource;
   parentSetId?: number | null;
-  sourceType: 'AUTO' | 'MANUAL' | 'IMPORTED';
-  algoVersion: string;
-  strategyName: string;
-  seed: number;
-  mode: SolveMode;
-  objective: SolveObjective;
-  resultStatus: 'FULL' | 'PARTIAL' | 'FAILED';
-  validationStatus: 'VALID' | 'INVALID' | 'UNVERIFIED';
-  fullyVerified: boolean;
-  allMustPlaced: boolean;
-  canAdopt: boolean;
-  adopted: boolean;
+  schemaVersion: string;
+  algorithmVersion: string;
+  paramsSnapshot?: SolveParams;
   containerCount: number;
-  placedCount: number;
-  unplacedCount: number;
-  mustUnplacedCount: number;
-  utilization: number;
+  totalPlaced: number;
+  totalUnplaced: number;
+  mustUnplaced: number;
+  totalUtilization: number;
   totalWeightKg: number;
   totalValue: number;
   errorCount: number;
   warningCount: number;
-  elapsedMs: number;
-  unplaced: UnplacedItem[];
+  fullyVerified: boolean;
+  partialResult: boolean;
+  adopted: boolean;
+  outdated: boolean;
+  canAdopt: boolean;
   plans?: Plan[];
+  unplaced?: UnplacedItem[];
+  issues?: Issue[];
   createdAt: string;
 }
 
@@ -263,17 +265,21 @@ export interface StepInfo {
   itemIds: string[];
 }
 
+export type SolveTaskStatus = 'PENDING' | 'RUNNING' | 'CANCELING' | 'SUCCEEDED' | 'CANCELED' | 'FAILED';
+
 export interface TaskProgress {
   taskId: number;
-  orderId: number;
-  status: 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELED' | 'INTERRUPTED';
-  progress: number;
-  stage: string;
-  bestUtilization: number;
-  bestPlacedCount: number;
+  status?: SolveTaskStatus;
+  queuePosition?: number;
   elapsedMs: number;
+  generation: number;
+  evaluations: number;
+  bestUtilization: number;
+  placedCount: number;
+  containers: number;
+  setId?: number | null;
+  stopReason?: string;
   errorMessage?: string;
-  solutionSetId?: number;
 }
 
 export interface SystemOverview {
@@ -303,6 +309,13 @@ export interface BackupRecord {
   createdAt: string;
 }
 
+export interface PrecheckIssue {
+  code: string;
+  level: 'ERROR' | 'WARNING';
+  itemCode?: string;
+  message: string;
+}
+
 export interface PrecheckResult {
   pass: boolean;
   totalQuantity: number;
@@ -311,34 +324,41 @@ export interface PrecheckResult {
   estimatedMinContainers: number;
   knownWeightKg: number;
   hasUnknownWeight: boolean;
-  issues: Issue[];
+  issues: PrecheckIssue[];
 }
 
 export interface SolveParams {
+  orderRevision?: number;
   mode: SolveMode;
   objective: SolveObjective;
   maxContainers: number;
   budgetMode: BudgetMode;
-  timeBudgetMs?: number;
+  timeBudgetSec?: number;
   maxEvaluations?: number;
-  seed?: number;
-  strategyName?: string;
+  seed?: string;
+  blockBuild?: boolean;
+  maxItemsPerStep?: number;
+  populationSize?: number;
+  maxGenerations?: number;
 }
 
 export interface SolveTask {
   id: number;
   orderId: number;
   orderRevision: number;
-  status: TaskProgress['status'];
-  progress: number;
-  stage: string;
-  bestUtilization: number;
-  bestPlacedCount: number;
-  elapsedMs: number;
+  status: SolveTaskStatus;
+  algorithmVersion: string;
+  seed: string;
+  params: SolveParams;
+  progress: TaskProgress;
+  errorCode?: string;
   errorMessage?: string;
-  solutionSetId?: number;
+  stopReason?: string;
+  resultSetId?: number | null;
+  queuePosition?: number;
   createdAt: string;
-  updatedAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
 }
 
 export interface AuditLog {
@@ -346,13 +366,51 @@ export interface AuditLog {
   action: string;
   entityType: string;
   entityId: string;
-  summary?: string;
-  detail?: string;
+  detail?: Record<string, unknown>;
   createdAt: string;
 }
 
+export type ImportMode = 'APPEND' | 'REPLACE';
+
+export interface ImportIssue {
+  sheet?: string;
+  row: number;
+  column: string;
+  field: string;
+  rawValue: string | null;
+  severity: 'ERROR' | 'WARNING';
+  code: string;
+  message: string;
+}
+
+export interface ImportPreviewRow {
+  rowNumber: number;
+  sheet?: string;
+  raw: Record<string, string>;
+  item: OrderItem | null;
+  status: 'VALID' | 'WARNING' | 'ERROR';
+  issues: ImportIssue[];
+  mergedIntoRow?: number;
+  mergedWithExisting?: boolean;
+}
+
+export interface ImportMergeInfo {
+  code: string;
+  sourceRows: number[];
+  mergedQuantity: number;
+  includesExisting: boolean;
+}
+
 export interface ImportParseResult {
-  items: OrderItem[];
-  errors: { row: number; field: string; message: string }[];
+  fileName: string;
+  sheetName?: string;
   totalRows: number;
+  validRows: number;
+  warningRows: number;
+  errorRows: number;
+  rows: ImportPreviewRow[];
+  items: OrderItem[];
+  issues: ImportIssue[];
+  merges: ImportMergeInfo[];
+  fatalError?: string;
 }

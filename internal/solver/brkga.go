@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,6 +104,17 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		}
 	}
 
+	if strings.EqualFold(strings.TrimSpace(req.Container.LoadingMode), "TOP") {
+		return nil, errors.New("UNSUPPORTED_FEATURE: 当前版本暂不支持顶部吊入(TOP)装载方式")
+	}
+	if strings.EqualFold(params.Objective, "VALUE") {
+		for _, it := range req.Items {
+			if it.Quantity > 0 && it.Value == nil && it.ValueMinor == nil {
+				return nil, fmt.Errorf("MISSING_ITEM_VALUE: 货物 %s 缺少价值，无法执行价值优先求解", it.Code)
+			}
+		}
+	}
+
 	// 1. 预处理与展开（§9）
 	expanded, impossible := preprocessItems(req.Container, req.Rules, req.Items)
 	n := len(expanded)
@@ -121,14 +133,14 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 	// 全部必然不可装时直接返回空方案（合法且数量守恒）
 	if n == 0 {
 		rep, _ := validator.ValidateSolutionSet(req.Container, req.Rules, req.Items, nil, impossible, false, false)
-		return buildFinalResult(req, nil, impossible, rep, "OPTIMAL", false, 0, 0, time.Since(startTime).Milliseconds()), nil
+		return buildFinalResult(req, nil, impossible, rep, "COMPLETED", false, 0, 0, time.Since(startTime).Milliseconds()), nil
 	}
 
 	// 2. S01–S08 确定性多策略启发式初始解（§20，保证 Anytime 尽快产出高质量合法解）
 	strategies := buildHeuristicOrders(expanded, req.Container, params.Objective, baseSeed)
 	var bestCand *multiBoxCandidate
 	evalCount := 0
-	stopReason := "OPTIMAL"
+	stopReason := "COMPLETED"
 
 	maxEvals := params.MaxEvaluations
 	if params.BudgetMode == "EVALUATIONS" && maxEvals <= 0 {
@@ -142,7 +154,7 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		}
 		if params.BudgetMode == "EVALUATIONS" {
 			if evalCount >= maxEvals {
-				return true, "MAX_EVALUATIONS"
+				return true, "EVALUATION_LIMIT"
 			}
 			return false, ""
 		}
@@ -195,7 +207,7 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			emitProgress(0, true)
 		}
 		if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
-			stopReason = "OPTIMAL"
+			stopReason = "COMPLETED"
 			break
 		}
 	}
@@ -246,7 +258,7 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 				if params.BudgetMode == "EVALUATIONS" {
 					rem := maxEvals - evalCount
 					if rem <= 0 {
-						stopReason = "MAX_EVALUATIONS"
+						stopReason = "EVALUATION_LIMIT"
 						break
 					}
 					if len(pendingIdx) > rem {
@@ -305,7 +317,7 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 				}
 
 				if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
-					stopReason = "OPTIMAL"
+					stopReason = "COMPLETED"
 					break
 				}
 				if stagnation >= cfg.stagnationLimit {

@@ -72,7 +72,11 @@ import {
 } from '../types';
 import { exportPlanDxf } from '../utils/exportDxf';
 import { exportPlanPdf } from '../utils/exportPdf';
-import { startCanvasVideoRecording, type VideoRecorderHandle } from '../utils/recordVideo';
+import {
+  detectSupportedVideoMime,
+  startCanvasVideoRecording,
+  type VideoRecorderHandle,
+} from '../utils/recordVideo';
 import { applyOrient, validatePlanTS } from '../validator/validator';
 
 /** 计算一键落地/贴合下方最高支撑面的目标 Z 坐标 (mm) */
@@ -256,14 +260,16 @@ export function WorkbenchView() {
   const [layerFilterMode, setLayerFilterMode] = useState<LayerFilterMode>('EXACT');
   const [isolatedIds, setIsolatedIds] = useState<string[] | null>(null);
 
-  // 求解配置与预检弹窗（§8.2）
+  // 求解配置与预检弹窗（§8.2）及采用方案二次确认弹窗（§9.3）
   const [showSolveConfig, setShowSolveConfig] = useState(false);
   const [precheckModal, setPrecheckModal] = useState<PrecheckResult | null>(null);
+  const [showAdoptModal, setShowAdoptModal] = useState(false);
+  const [adopting, setAdopting] = useState(false);
   const [solveMode, setSolveMode] = useState<SolveMode>('SINGLE');
   const [solveObjective, setSolveObjective] = useState<SolveObjective>('VOLUME');
   const [maxContainers, setMaxContainers] = useState(3);
   const [budgetMode, setBudgetMode] = useState<BudgetMode>('TIME');
-  const [timeBudgetMs, setTimeBudgetMs] = useState(3500);
+  const [timeBudgetSec, setTimeBudgetSec] = useState(5);
   const [maxEvaluations, setMaxEvaluations] = useState(400);
 
   // 订单详情与消息
@@ -500,6 +506,10 @@ export function WorkbenchView() {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === 'Escape') {
+        if (showAdoptModal) {
+          setShowAdoptModal(false);
+          return;
+        }
         if (precheckModal) {
           setPrecheckModal(null);
           return;
@@ -521,7 +531,7 @@ export function WorkbenchView() {
         return;
       }
 
-      if (precheckModal) return;
+      if (precheckModal || showAdoptModal) return;
 
       switch (e.key) {
         case ' ':
@@ -579,7 +589,7 @@ export function WorkbenchView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fieldMode, precheckModal, showSolveConfig, isolatedIds]);
+  }, [fieldMode, precheckModal, showAdoptModal, showSolveConfig, isolatedIds]);
 
   useEffect(() => {
     animRef.current?.setSpeed(speed);
@@ -723,37 +733,43 @@ export function WorkbenchView() {
     }
     try {
       const res = await api.submitSolve(currentOrderId, {
+        orderRevision: orderDetail?.revision ?? orders.find((o) => o.id === currentOrderId)?.revision,
         mode: solveMode,
         objective: solveObjective,
         maxContainers,
         budgetMode,
-        timeBudgetMs: budgetMode === 'TIME' ? timeBudgetMs : undefined,
+        timeBudgetSec: budgetMode === 'TIME' ? timeBudgetSec : undefined,
         maxEvaluations: budgetMode === 'EVALUATIONS' ? maxEvaluations : undefined,
+        blockBuild: true,
       });
       setTaskProgress({
         taskId: res.taskId,
-        orderId: res.orderId,
-        status: 'RUNNING',
-        progress: 0.05,
-        stage: '求解中...',
-        bestUtilization: 0,
-        bestPlacedCount: 0,
+        status: (res.status as TaskProgress['status']) || 'PENDING',
+        queuePosition: res.queuePosition,
         elapsedMs: 0,
+        generation: 0,
+        evaluations: 0,
+        bestUtilization: 0,
+        placedCount: 0,
+        containers: 0,
       });
 
-      const handleTerminal = (status: string, solutionSetId?: number, errorMessage?: string) => {
+      let terminated = false;
+      const handleTerminal = (status: string, setId?: number | null, errorMessage?: string) => {
+        if (terminated) return;
+        terminated = true;
         sseRef.current?.close();
         sseRef.current = null;
         if (pollTimerRef.current !== null) {
           window.clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
         }
-        if (status === 'SUCCEEDED' && solutionSetId) {
+        if ((status === 'SUCCEEDED' || status === 'CANCELED') && setId) {
           void (async () => {
             const [ords, sols, full] = await Promise.all([
               api.listOrders(),
               api.listSolutions(currentOrderId),
-              api.getSolution(solutionSetId),
+              api.getSolution(setId),
             ]);
             setOrders(ords);
             setSolutions(sols);
@@ -762,8 +778,11 @@ export function WorkbenchView() {
               await selectPlanById(full.plans[0].planId);
             }
             setBanner({
-              type: 'ok',
-              text: `求解完成：利用率 ${(full.utilization * 100).toFixed(2)}%，装入 ${full.placedCount} 件，未装 ${full.unplacedCount} 件`,
+              type: status === 'SUCCEEDED' ? 'ok' : 'info',
+              text:
+                status === 'SUCCEEDED'
+                  ? `求解完成：利用率 ${(full.totalUtilization * 100).toFixed(2)}%，装入 ${full.totalPlaced} 件，未装 ${full.totalUnplaced} 件`
+                  : `求解已取消（已保存部分结果）：利用率 ${(full.totalUtilization * 100).toFixed(2)}%，装入 ${full.totalPlaced} 件`,
             });
           })();
         } else if (status === 'FAILED') {
@@ -781,15 +800,17 @@ export function WorkbenchView() {
           const data = JSON.parse(ev.data) as TaskProgress;
           setTaskProgress(data);
           if (data.status === 'SUCCEEDED' || data.status === 'FAILED' || data.status === 'CANCELED') {
-            handleTerminal(data.status, data.solutionSetId, data.errorMessage);
+            handleTerminal(data.status, data.setId, data.errorMessage);
           }
         } catch {
           // ignore
         }
       };
-      es.addEventListener('progress', onEvt);
-      es.addEventListener('done', onEvt);
+      for (const evType of ['pending', 'started', 'progress', 'best', 'done', 'canceled', 'failed']) {
+        es.addEventListener(evType, onEvt);
+      }
       es.onerror = () => {
+        if (terminated) return;
         // §30.6 SSE 断开不将任务标为失败，切换为轮询恢复任务状态
         es.close();
         sseRef.current = null;
@@ -799,20 +820,23 @@ export function WorkbenchView() {
             void (async () => {
               try {
                 const t = await api.getTask(res.taskId);
+                const resolvedSetId = t.resultSetId ?? t.progress?.setId ?? null;
                 setTaskProgress({
                   taskId: t.id,
-                  orderId: t.orderId,
                   status: t.status,
-                  progress: t.progress,
-                  stage: t.stage || '恢复同步中...',
-                  bestUtilization: t.bestUtilization,
-                  bestPlacedCount: t.bestPlacedCount,
-                  elapsedMs: t.elapsedMs,
-                  solutionSetId: t.solutionSetId,
+                  queuePosition: t.queuePosition,
+                  elapsedMs: t.progress?.elapsedMs ?? 0,
+                  generation: t.progress?.generation ?? 0,
+                  evaluations: t.progress?.evaluations ?? 0,
+                  bestUtilization: t.progress?.bestUtilization ?? 0,
+                  placedCount: t.progress?.placedCount ?? 0,
+                  containers: t.progress?.containers ?? 0,
+                  setId: resolvedSetId,
+                  stopReason: t.stopReason,
                   errorMessage: t.errorMessage,
                 });
                 if (t.status === 'SUCCEEDED' || t.status === 'FAILED' || t.status === 'CANCELED') {
-                  handleTerminal(t.status, t.solutionSetId, t.errorMessage);
+                  handleTerminal(t.status, resolvedSetId, t.errorMessage);
                 }
               } catch {
                 // 等待下一次轮询重试
@@ -956,6 +980,7 @@ export function WorkbenchView() {
 
   const handleAdopt = async () => {
     if (!currentOrderId || !currentSolution) return;
+    setAdopting(true);
     try {
       await api.adoptSolution(currentOrderId, currentSolution.id);
       const [ords, sols, full] = await Promise.all([
@@ -966,9 +991,12 @@ export function WorkbenchView() {
       setOrders(ords);
       setSolutions(sols);
       setCurrentSolution(full);
+      setShowAdoptModal(false);
       setBanner({ type: 'ok', text: `已采用方案 #${currentSolution.id}` });
     } catch (e) {
       setBanner({ type: 'err', text: e instanceof Error ? e.message : '采用方案失败' });
+    } finally {
+      setAdopting(false);
     }
   };
 
@@ -1009,10 +1037,19 @@ export function WorkbenchView() {
     if (!currentPlan) return;
     const currentView = sceneRef.current?.captureDataURL();
     const fourView = sceneRef.current?.captureFourViewDataURL();
+    const effectivePlan: Plan =
+      editMode && draftPlacements
+        ? {
+            ...currentPlan,
+            placements: activePlacements,
+            issues: activeIssues,
+            summary: liveReport?.summary ?? currentPlan.summary,
+          }
+        : currentPlan;
     await exportPlanPdf({
       orderName: currentOrder?.name,
       solution: currentSolution,
-      plan: currentPlan,
+      plan: effectivePlan,
       steps,
       unplaced: sortedUnplaced,
       currentViewDataUrl: currentView,
@@ -1027,6 +1064,8 @@ export function WorkbenchView() {
     showToast('已导出 AutoCAD DXF 图纸（含 3D 模型与 2D 三视图，单位 mm）');
   };
 
+  const videoSupported = useMemo(() => detectSupportedVideoMime() !== null, []);
+
   const handleToggleRecordVideo = () => {
     if (isRecording) {
       recorderRef.current?.stop();
@@ -1038,6 +1077,7 @@ export function WorkbenchView() {
     const res = startCanvasVideoRecording({
       sourceCanvas: sceneRef.current.getCanvas(),
       filename: `container-loading-${currentPlan.planId}-box${currentPlan.containerNo}.webm`,
+      theme,
       getOverlayText: () => {
         const st = useAppStore.getState();
         const stepNum = st.activeStep ?? st.completedStep;
@@ -1184,7 +1224,18 @@ export function WorkbenchView() {
   const currentOrder = orders.find((o) => o.id === currentOrderId) ?? null;
   const isHistoricalSolution =
     currentOrder && currentSolution && currentSolution.orderRevision !== currentOrder.revision;
-  const isSolving = taskProgress?.status === 'RUNNING' || taskProgress?.status === 'PENDING';
+  const isSolving =
+    taskProgress?.status === 'RUNNING' ||
+    taskProgress?.status === 'PENDING' ||
+    taskProgress?.status === 'CANCELING';
+  const solveProgressPct = useMemo(() => {
+    if (!taskProgress) return 0;
+    if (taskProgress.status === 'PENDING') return 5;
+    if (budgetMode === 'EVALUATIONS') {
+      return Math.min(95, Math.max(8, Math.round((taskProgress.evaluations / Math.max(1, maxEvaluations)) * 100)));
+    }
+    return Math.min(95, Math.max(8, Math.round((taskProgress.elapsedMs / Math.max(1000, timeBudgetSec * 1000)) * 100)));
+  }, [taskProgress, budgetMode, maxEvaluations, timeBudgetSec]);
 
   return (
     <div className="h-full flex flex-col overflow-hidden bg-[var(--color-page-bg)]">
@@ -1219,7 +1270,7 @@ export function WorkbenchView() {
             >
               {solutions.map((s) => (
                 <option key={s.id} value={s.id}>
-                  方案 #{s.id} ({s.sourceType}) · {(s.utilization * 100).toFixed(1)}% {s.adopted ? '★' : ''}
+                  方案 #{s.id} ({s.source}) · {(s.totalUtilization * 100).toFixed(1)}% {s.adopted ? '★' : ''}
                 </option>
               ))}
             </select>
@@ -1279,10 +1330,18 @@ export function WorkbenchView() {
 
           {currentSolution && (
             <button
-              onClick={() => void handleAdopt()}
+              onClick={() => setShowAdoptModal(true)}
               disabled={!currentSolution.canAdopt || currentSolution.adopted}
               className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-amber-500 disabled:opacity-40 cursor-pointer"
-              title={currentSolution.canAdopt ? '采用当前方案' : '存在校验错误或必装未装'}
+              title={
+                currentSolution.adopted
+                  ? '该方案已采用'
+                  : currentSolution.canAdopt
+                    ? '采用当前方案（弹出二次确认）'
+                    : currentSolution.outdated
+                      ? '订单已修改，历史版本方案不可采用'
+                      : '存在校验错误或必装未装，无法采用'
+              }
             >
               <Star className={`w-3.5 h-3.5 ${currentSolution.adopted ? 'fill-amber-400 text-amber-400' : ''}`} />
               {currentSolution.adopted ? '已采用' : '采用方案'}
@@ -1327,15 +1386,22 @@ export function WorkbenchView() {
 
       {isSolving && taskProgress && (
         <div className="px-4 py-1.5 bg-blue-500/10 border-b ind-border text-xs flex items-center justify-between gap-4 shrink-0 tabular-nums">
-          <span className="font-medium text-[#1677ff]">{taskProgress.stage}</span>
+          <span className="font-medium text-[#1677ff]">
+            {taskProgress.status === 'PENDING'
+              ? `排队中${taskProgress.queuePosition ? ` (#${taskProgress.queuePosition})` : ''}...`
+              : taskProgress.status === 'CANCELING'
+                ? '正在取消求解...'
+                : `求解中 · 第 ${taskProgress.generation} 代 · 评估 ${taskProgress.evaluations} 次`}
+          </span>
           <div className="flex-1 max-w-md h-2 rounded-full bg-slate-300/50 overflow-hidden">
             <div
               className="h-full bg-[#1677ff] transition-all"
-              style={{ width: `${Math.min(100, Math.round(taskProgress.progress * 100))}%` }}
+              style={{ width: `${solveProgressPct}%` }}
             />
           </div>
           <span>
-            最优利用率 {(taskProgress.bestUtilization * 100).toFixed(1)}% · 已装 {taskProgress.bestPlacedCount} 件
+            最优利用率 {(taskProgress.bestUtilization * 100).toFixed(1)}% · 已装 {taskProgress.placedCount} 件 ·{' '}
+            {(taskProgress.elapsedMs / 1000).toFixed(1)}s
           </span>
         </div>
       )}
@@ -1402,18 +1468,18 @@ export function WorkbenchView() {
               onChange={(e) => setBudgetMode(e.target.value as BudgetMode)}
               className="h-7 px-2 rounded border ind-border ind-panel"
             >
-              <option value="TIME">按耗时 (ms)</option>
+              <option value="TIME">按耗时 (秒)</option>
               <option value="EVALUATIONS">按评估次数</option>
             </select>
           </label>
           {budgetMode === 'TIME' ? (
             <input
               type="number"
-              min={500}
-              max={60000}
-              step={500}
-              value={timeBudgetMs}
-              onChange={(e) => setTimeBudgetMs(Number(e.target.value))}
+              min={1}
+              max={300}
+              step={1}
+              value={timeBudgetSec}
+              onChange={(e) => setTimeBudgetSec(Math.max(1, Math.min(300, Number(e.target.value))))}
               className="h-7 w-20 px-2 rounded border ind-border ind-panel tabular-nums"
             />
           ) : (
@@ -1972,7 +2038,7 @@ export function WorkbenchView() {
 
           {/* §6.6 左下角状态 HUD */}
           {currentPlan && (
-            <div className="absolute bottom-3 left-3 z-10 ind-panel/90 border rounded-md px-2.5 py-1.5 text-[11px] tabular-nums shadow-sm pointer-events-none">
+            <div className="absolute bottom-3 left-3 z-10 ind-panel border rounded-md px-2.5 py-1.5 text-[11px] tabular-nums shadow-sm pointer-events-none">
               <div className="font-semibold">
                 {currentPlan.container.name} · 第 {currentPlan.containerNo} 箱
               </div>
@@ -2134,10 +2200,10 @@ export function WorkbenchView() {
                           <div className="ind-text-secondary">整单未装</div>
                           <div
                             className={`text-base font-semibold mt-0.5 ${
-                              (currentSolution?.unplacedCount ?? 0) > 0 ? 'text-[#cf1322]' : 'text-[#16803d]'
+                              (currentSolution?.totalUnplaced ?? 0) > 0 ? 'text-[#cf1322]' : 'text-[#16803d]'
                             }`}
                           >
-                            {currentSolution?.unplacedCount ?? 0} 件
+                            {currentSolution?.totalUnplaced ?? 0} 件
                           </div>
                         </button>
                         <div className="p-2.5 rounded border ind-border ind-subtle">
@@ -2633,12 +2699,17 @@ export function WorkbenchView() {
 
             <button
               onClick={handleToggleRecordVideo}
-              className={`h-8 px-2 rounded border text-xs flex items-center gap-1 cursor-pointer ${
+              disabled={!isRecording && !videoSupported}
+              className={`h-8 px-2 rounded border text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer ${
                 isRecording
                   ? 'border-[#cf1322] bg-[#cf1322] text-white'
                   : 'ind-border hover:border-[#1677ff]'
               }`}
-              title="录制 3D 装载动画视频 (WebM)"
+              title={
+                videoSupported
+                  ? '录制 3D 装载动画视频 (WebM)'
+                  : '当前浏览器不支持 WebM 视频录制，请使用最新版 Chrome 或 Edge'
+              }
             >
               <Video className="w-3.5 h-3.5" /> {isRecording ? '停止录制' : '录屏'}
             </button>
@@ -2714,6 +2785,75 @@ export function WorkbenchView() {
                 title={precheckModal.pass ? '忽略警告并继续求解' : '存在阻断性错误，请先修改订单'}
               >
                 继续计算规划方案
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* §9.3 采用方案二次确认弹窗 */}
+      {showAdoptModal && currentSolution && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="ind-panel border rounded-lg max-w-md w-full p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-base">
+                <CheckCircle2 className="w-5 h-5 text-[#1677ff]" />
+                确认采用方案 #{currentSolution.id}？
+              </div>
+              <button
+                onClick={() => setShowAdoptModal(false)}
+                className="p-1 rounded hover:bg-slate-500/15 ind-text-secondary cursor-pointer"
+                aria-label="关闭确认弹窗"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-sm space-y-1.5 tabular-nums">
+              <div>
+                所属订单：{currentOrder?.name ?? `#${currentSolution.orderId}`} (V{currentSolution.orderRevision})
+              </div>
+              <div>方案名称：{currentSolution.name}</div>
+              <div>使用集装箱：{currentSolution.containerCount} 个</div>
+              <div>
+                已装货物：{currentSolution.totalPlaced} 件 · 未装：{currentSolution.totalUnplaced} 件
+              </div>
+              <div>体积利用率：{(currentSolution.totalUtilization * 100).toFixed(2)}%</div>
+              <div>
+                校验错误：{currentSolution.errorCount} 项 · 警告：{currentSolution.warningCount} 项
+              </div>
+            </div>
+
+            {currentSolution.warningCount > 0 && (
+              <div className="p-2.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  该方案存在 {currentSolution.warningCount} 项非阻塞警告，建议在右侧「校验」面板核对详情后再采用。
+                </span>
+              </div>
+            )}
+
+            {!currentSolution.fullyVerified && (
+              <div className="p-2.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>当前方案包含未知重量货物，载重与承压校验未完整验证。</span>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => setShowAdoptModal(false)}
+                disabled={adopting}
+                className="h-9 px-4 rounded-md border ind-border text-sm cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => void handleAdopt()}
+                disabled={adopting}
+                className="h-9 px-4 rounded-md bg-[#1677ff] hover:bg-[#4096ff] text-white text-sm font-medium cursor-pointer disabled:opacity-50"
+              >
+                {adopting ? '采用中...' : '确认采用'}
               </button>
             </div>
           </div>

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"container-packing/internal/model"
 	"container-packing/internal/repository"
@@ -52,6 +53,14 @@ func (s *PackingService) PrecheckOrder(orderID int64) (*model.PrecheckResult, er
 		ContainerVolM3: float64(container.VolumeMm3()) / 1e9,
 		Issues:         make([]model.PrecheckIssue, 0),
 	}
+	if strings.EqualFold(strings.TrimSpace(container.LoadingMode), "TOP") {
+		res.Pass = false
+		res.Issues = append(res.Issues, model.PrecheckIssue{
+			Code:    "UNSUPPORTED_FEATURE",
+			Level:   "ERROR",
+			Message: "当前版本暂不支持顶部吊入(TOP)装载方式",
+		})
+	}
 
 	var totalVolMm3 int64
 	var knownWeightG int64
@@ -90,6 +99,13 @@ func (s *PackingService) PrecheckOrder(orderID int64) (*model.PrecheckResult, er
 			res.Issues = append(res.Issues, model.PrecheckIssue{
 				Code: "E09", Level: "ERROR", ItemCode: it.Code,
 				Message: fmt.Sprintf("货物 %s 在允许朝向下均无法通过门口或装入箱内", it.Code),
+			})
+		}
+		if strings.EqualFold(order.Objective, "VALUE") && it.Value == nil && it.ValueMinor == nil {
+			res.Pass = false
+			res.Issues = append(res.Issues, model.PrecheckIssue{
+				Code: "MISSING_ITEM_VALUE", Level: "ERROR", ItemCode: it.Code,
+				Message: fmt.Sprintf("货物 %s 缺少价值，价值优先模式下所有货物必须填写单件价值", it.Code),
 			})
 		}
 	}

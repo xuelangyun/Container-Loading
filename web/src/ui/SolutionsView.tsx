@@ -11,7 +11,14 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useAppStore } from '../store/useAppStore';
-import type { SolutionSet } from '../types';
+import type { SolutionSet, SolutionSource } from '../types';
+
+const SOURCE_LABELS: Record<SolutionSource, string> = {
+  SOLVER: '自动求解',
+  MANUAL: '3D微调',
+  DERIVED: '派生方案',
+  IMPORT: '外部导入',
+};
 
 /**
  * §9 方案管理与方案对比页面：
@@ -169,8 +176,12 @@ export function SolutionsView() {
                 <thead className="ind-subtle border-b ind-border text-xs ind-text-secondary">
                   <tr>
                     <th className="text-left px-3 py-2">对比指标</th>
-                    <th className="text-right px-3 py-2">方案 #{compA.id} ({compA.sourceType})</th>
-                    <th className="text-right px-3 py-2">方案 #{compB.id} ({compB.sourceType})</th>
+                    <th className="text-right px-3 py-2">
+                      方案 #{compA.id} ({SOURCE_LABELS[compA.source] ?? compA.source})
+                    </th>
+                    <th className="text-right px-3 py-2">
+                      方案 #{compB.id} ({SOURCE_LABELS[compB.source] ?? compB.source})
+                    </th>
                     <th className="text-right px-3 py-2">差异 (B - A)</th>
                   </tr>
                 </thead>
@@ -178,24 +189,24 @@ export function SolutionsView() {
                   {[
                     {
                       label: '体积利用率',
-                      a: `${(compA.utilization * 100).toFixed(2)}%`,
-                      b: `${(compB.utilization * 100).toFixed(2)}%`,
-                      diff: `${compB.utilization - compA.utilization >= 0 ? '+' : ''}${((compB.utilization - compA.utilization) * 100).toFixed(2)}%`,
-                      good: compB.utilization >= compA.utilization,
+                      a: `${(compA.totalUtilization * 100).toFixed(2)}%`,
+                      b: `${(compB.totalUtilization * 100).toFixed(2)}%`,
+                      diff: `${compB.totalUtilization - compA.totalUtilization >= 0 ? '+' : ''}${((compB.totalUtilization - compA.totalUtilization) * 100).toFixed(2)}%`,
+                      good: compB.totalUtilization >= compA.totalUtilization,
                     },
                     {
                       label: '已装件数',
-                      a: `${compA.placedCount} 件`,
-                      b: `${compB.placedCount} 件`,
-                      diff: `${compB.placedCount - compA.placedCount >= 0 ? '+' : ''}${compB.placedCount - compA.placedCount}`,
-                      good: compB.placedCount >= compA.placedCount,
+                      a: `${compA.totalPlaced} 件`,
+                      b: `${compB.totalPlaced} 件`,
+                      diff: `${compB.totalPlaced - compA.totalPlaced >= 0 ? '+' : ''}${compB.totalPlaced - compA.totalPlaced}`,
+                      good: compB.totalPlaced >= compA.totalPlaced,
                     },
                     {
                       label: '未装件数',
-                      a: `${compA.unplacedCount} 件`,
-                      b: `${compB.unplacedCount} 件`,
-                      diff: `${compB.unplacedCount - compA.unplacedCount >= 0 ? '+' : ''}${compB.unplacedCount - compA.unplacedCount}`,
-                      good: compB.unplacedCount <= compA.unplacedCount,
+                      a: `${compA.totalUnplaced} 件`,
+                      b: `${compB.totalUnplaced} 件`,
+                      diff: `${compB.totalUnplaced - compA.totalUnplaced >= 0 ? '+' : ''}${compB.totalUnplaced - compA.totalUnplaced}`,
+                      good: compB.totalUnplaced <= compA.totalUnplaced,
                     },
                     {
                       label: '使用箱数',
@@ -263,7 +274,12 @@ export function SolutionsView() {
                 <tbody className="divide-y ind-border">
                   {list.map((ss) => {
                     const checked = compareIds.includes(ss.id);
-                    const isHistorical = currentOrder && ss.orderRevision !== currentOrder.revision;
+                    const isHistorical = ss.outdated || (currentOrder && ss.orderRevision !== currentOrder.revision);
+                    const isFull = ss.totalUnplaced === 0 && !ss.partialResult;
+                    const isValid = ss.errorCount === 0;
+                    const adoptDisabledReason = ss.outdated
+                      ? '订单已修改，历史版本方案不可采用'
+                      : '存在校验错误或必装未装，无法采用';
                     return (
                       <tr key={ss.id} className={checked ? 'bg-blue-500/10' : 'hover:bg-blue-500/5'}>
                         <td className="px-3 py-2.5 text-center">
@@ -279,7 +295,7 @@ export function SolutionsView() {
                           <div className="font-medium tabular-nums flex items-center gap-1.5">
                             #{ss.id}
                             <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-500/15">
-                              {ss.sourceType}
+                              {SOURCE_LABELS[ss.source] ?? ss.source}
                             </span>
                             {ss.adopted && (
                               <span className="text-[11px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 inline-flex items-center gap-0.5">
@@ -288,7 +304,7 @@ export function SolutionsView() {
                             )}
                           </div>
                           <div className="text-[11px] ind-text-secondary mt-0.5">
-                            {ss.strategyName} · {ss.algoVersion}
+                            {ss.name} · v{ss.algorithmVersion}
                           </div>
                         </td>
                         <td className="px-3 py-2.5 tabular-nums text-xs">
@@ -300,30 +316,32 @@ export function SolutionsView() {
                           )}
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums text-xs">
-                          {ss.containerCount} 箱 · {ss.placedCount} 装 / {ss.unplacedCount} 未装
+                          {ss.containerCount} 箱 · {ss.totalPlaced} 装 / {ss.totalUnplaced} 未装
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums font-semibold">
-                          {(ss.utilization * 100).toFixed(2)}%
+                          {(ss.totalUtilization * 100).toFixed(2)}%
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap gap-1 text-[11px]">
                             <span
                               className={`px-1.5 py-0.5 rounded ${
-                                ss.resultStatus === 'FULL'
+                                isFull
                                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                                   : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                               }`}
                             >
-                              {ss.resultStatus === 'FULL' ? '全部装入' : '部分未装'}
+                              {isFull ? '全部装入' : ss.partialResult ? '部分结果' : '部分未装'}
                             </span>
                             <span
                               className={`px-1.5 py-0.5 rounded ${
-                                ss.validationStatus === 'VALID'
-                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                isValid
+                                  ? ss.fullyVerified
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                   : 'bg-red-500/15 text-red-700 dark:text-red-300'
                               }`}
                             >
-                              {ss.validationStatus === 'VALID' ? '校验通过' : `错误 ${ss.errorCount}`}
+                              {isValid ? (ss.fullyVerified ? '校验通过' : '未完整验证') : `错误 ${ss.errorCount}`}
                             </span>
                             <span
                               className={`px-1.5 py-0.5 rounded ${
@@ -348,7 +366,7 @@ export function SolutionsView() {
                               disabled={!ss.canAdopt || ss.adopted}
                               onClick={() => setAdoptTarget(ss)}
                               className="px-2 py-1 rounded text-xs border ind-border hover:border-[#1677ff] disabled:opacity-40 cursor-pointer"
-                              title={ss.canAdopt ? '采用此方案' : '存在校验错误或必装未装，无法采用'}
+                              title={ss.canAdopt ? '采用此方案' : adoptDisabledReason}
                             >
                               采用
                             </button>
@@ -390,8 +408,8 @@ export function SolutionsView() {
             <div className="text-sm space-y-1.5 tabular-nums">
               <div>所属订单：{currentOrder?.name ?? `#${adoptTarget.orderId}`}</div>
               <div>使用集装箱：{adoptTarget.containerCount} 个</div>
-              <div>已装货物：{adoptTarget.placedCount} 件 · 未装：{adoptTarget.unplacedCount} 件</div>
-              <div>体积利用率：{(adoptTarget.utilization * 100).toFixed(2)}%</div>
+              <div>已装货物：{adoptTarget.totalPlaced} 件 · 未装：{adoptTarget.totalUnplaced} 件</div>
+              <div>体积利用率：{(adoptTarget.totalUtilization * 100).toFixed(2)}%</div>
               <div>
                 校验错误：{adoptTarget.errorCount} 项 · 警告：{adoptTarget.warningCount} 项
               </div>
