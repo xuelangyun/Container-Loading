@@ -1,0 +1,79 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: container-loading-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Windows and Linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Test Go
+        run: go test ./...
+
+      - name: Build Windows and Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/Container-Loading-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/Container-Loading-linux-amd64 .
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: build-${{ github.run_number }}
+        run: |
+          gh release create "$TAG_NAME" \
+            dist/Container-Loading-windows-amd64.exe \
+            dist/Container-Loading-linux-amd64 \
+            --title "Build ${{ github.run_number }}" \
+            --notes "自动构建发布。提交：${{ github.sha }}"
+
+      - name: Keep only the latest 3 releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 100 --json tagName,isDraft \
+            --jq '[.[] | select(.isDraft == false)] | .[3:][] | .tagName' |
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "删除旧 Release：$tag"
+            gh release delete "$tag" --yes --cleanup-tag
+          done
