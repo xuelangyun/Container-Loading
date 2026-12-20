@@ -83,9 +83,12 @@ export function App() {
       {/* §4.2 顶部导航栏：56px 现代工业风 */}
       <header className="h-[var(--header-height)] px-4 border-b ind-border ind-panel flex items-center justify-between shrink-0 gap-4">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-md bg-[#1677ff] text-white flex items-center justify-center shrink-0">
-            <Box className="w-4 h-4" />
-          </div>
+          <img
+            src="/app-icon.ico"
+            alt=""
+            aria-hidden="true"
+            className="w-8 h-8 rounded-md object-cover shrink-0"
+          />
           <span className="text-[18px] font-semibold tracking-tight truncate">集装箱智能装箱系统</span>
           <span className="text-[11px] px-1.5 py-0.5 rounded bg-blue-500/15 text-[#1677ff] dark:text-[#69b1ff] font-medium shrink-0">
             v2.3
