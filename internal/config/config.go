@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"runtime"
-	"strconv"
 )
 
 const (
@@ -14,9 +13,7 @@ const (
 )
 
 type ServerConfig struct {
-	Host             string `json:"host"`
-	Port             int    `json:"port"`
-	MaxRequestBodyMB int64  `json:"maxRequestBodyMb"`
+	MaxRequestBodyMB int64 `json:"maxRequestBodyMb"`
 }
 
 type DatabaseConfig struct {
@@ -63,8 +60,6 @@ func Default() Config {
 	}
 	return Config{
 		Server: ServerConfig{
-			Host:             "127.0.0.1",
-			Port:             8080,
 			MaxRequestBodyMB: 32,
 		},
 		Database: DatabaseConfig{
@@ -101,14 +96,6 @@ func Load() Config {
 	cfg := Default()
 	if data, err := os.ReadFile("config.json"); err == nil {
 		_ = json.Unmarshal(data, &cfg)
-	}
-	if v := os.Getenv("PACKING_HOST"); v != "" {
-		cfg.Server.Host = v
-	}
-	if v := os.Getenv("PACKING_PORT"); v != "" {
-		if p, err := strconv.Atoi(v); err == nil && p > 0 {
-			cfg.Server.Port = p
-		}
 	}
 	if v := os.Getenv("PACKING_DB"); v != "" {
 		cfg.Database.Path = v

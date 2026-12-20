@@ -46,12 +46,17 @@ jobs:
       - name: Test Go
         run: go test ./...
 
+      - name: Install Windows icon resource tool
+        run: go install github.com/akavel/rsrc@latest
+
       - name: Build Windows and Linux binaries
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
 
+          # Embed the same ICO used by the web favicon into the Windows executable.
+          rsrc -arch amd64 -ico web/public/app-icon.ico -o rsrc_windows_amd64.syso
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/Container-Loading-windows-amd64.exe .
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/Container-Loading-linux-amd64 .
 

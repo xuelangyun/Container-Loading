@@ -67,13 +67,14 @@
 │   ├── config/                # 运行配置
 │   ├── model/                 # 核心领域模型
 │   ├── repository/            # SQLite 持久化层
-│   ├── service/               # 业务服务编排
+│   ├── service/                # 业务服务编排
 │   ├── solver/                # 装箱求解器（BRKGA / 高度图 / 多箱 / 分步）
 │   ├── task/                  # 异步任务与 SSE 推送管理
 │   └── validator/             # 服务端独立规则校验器
 ├── migrations/                # 内嵌 SQLite Schema 迁移脚本
 ├── testdata/                  # 校验基准测试向量
 ├── web/                       # React + TypeScript + Three.js 前端
+│   ├── public/app-icon.ico    # 与 Windows 执行文件统一的应用图标
 │   ├── src/
 │   │   ├── anim/              # 防穿模轨迹规划、动画控制器与 0 穿模测试
 │   │   ├── api/               # 后端 API 客户端
@@ -116,6 +117,12 @@ CGO_ENABLED=0 go test -count=1 ./... && go vet ./... && go build -trimpath -o pa
 ```
 
 构建完成后直接运行 `packing-server.exe`（或 `./packing-server`），服务内置前端页面与 SQLite 数据库初始化，开箱即用。
+
+### 网络访问与端口
+- 程序启动时由操作系统自动分配一个空闲随机端口，不需要预先配置端口。
+- HTTP 服务监听所有 IPv4 网卡，不设置客户端 IP 白名单；启动日志会打印本机访问地址和检测到的局域网访问地址。
+- 程序默认自动打开本机浏览器；其他设备可使用启动日志中的局域网地址访问。
+- **安全提示：** 当前应用没有登录认证。监听所有网卡意味着任何能够连接该端口的设备都可以访问页面和业务 API。随机端口不是安全措施；不要直接暴露到不可信公网，必要时通过系统防火墙或可信网络隔离控制访问。
 
 ---
 

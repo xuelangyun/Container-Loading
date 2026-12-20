@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"syscall"
 	"time"
 
@@ -54,19 +56,31 @@ func Run() {
 
 	distFS, _ := web.StaticFS()
 
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
+	// 监听所有 IPv4 网卡，由操作系统分配空闲端口；不做客户端 IP 白名单过滤。
+	listener, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		slog.Error("HTTP 监听启动失败", "err", err)
+		os.Exit(1)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	urls := serverURLs(port)
+
 	httpSrv := &http.Server{
-		Addr:              addr,
+		Addr:              listener.Addr().String(),
 		Handler:           api.NewRouter(srv, distFS),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		slog.Info("集装箱智能装箱系统 v2.0 已启动", "url", "http://"+addr, "db", cfg.Database.Path)
+		slog.Info("集装箱智能装箱系统 v2.0 已启动",
+			"listen", listener.Addr().String(),
+			"urls", urls,
+			"db", cfg.Database.Path,
+		)
 		if cfg.OpenUI {
-			openBrowser("http://" + addr)
+			openBrowser(urls[0])
 		}
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("HTTP 服务异常退出", "err", err)
 			os.Exit(1)
 		}
@@ -80,6 +94,43 @@ func Run() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
+}
+
+// serverURLs 返回本机回环地址和可用的局域网 IPv4 地址，方便其他设备访问。
+func serverURLs(port int) []string {
+	portText := fmt.Sprint(port)
+	urls := []string{"http://127.0.0.1:" + portText}
+	seen := map[string]struct{}{urls[0]: {}}
+
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return urls
+	}
+	var lanURLs []string
+	for _, addr := range addrs {
+		var ip net.IP
+		switch value := addr.(type) {
+		case *net.IPNet:
+			ip = value.IP
+		case *net.IPAddr:
+			ip = value.IP
+		}
+		if ip == nil || ip.IsLoopback() {
+			continue
+		}
+		ip = ip.To4()
+		if ip == nil {
+			continue
+		}
+		url := "http://" + net.JoinHostPort(ip.String(), portText)
+		if _, exists := seen[url]; exists {
+			continue
+		}
+		seen[url] = struct{}{}
+		lanURLs = append(lanURLs, url)
+	}
+	sort.Strings(lanURLs)
+	return append(urls, lanURLs...)
 }
 
 func openBrowser(url string) {
