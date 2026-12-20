@@ -35,7 +35,6 @@ export function App() {
     setCurrentPlan,
   } = useAppStore();
 
-  // 同步 CSS 主题变量（§3.3）
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
@@ -80,14 +79,13 @@ export function App() {
 
   return (
     <div className="h-screen h-[100dvh] flex flex-col bg-[var(--color-page-bg)] text-[var(--color-text-primary)] overflow-hidden">
-      {/* §4.2 顶部导航栏：56px 现代工业风 */}
       <header className="h-[var(--header-height)] px-4 border-b ind-border ind-panel flex items-center justify-between shrink-0 gap-4">
         <div className="flex items-center gap-3 min-w-0">
           <img
-            src="/app-icon.ico"
+            src="/app-icon.png"
             alt=""
             aria-hidden="true"
-            className="w-8 h-8 rounded-md object-cover shrink-0"
+            className="w-9 h-9 object-contain shrink-0"
           />
           <span className="text-[18px] font-semibold tracking-tight truncate">集装箱智能装箱系统</span>
           <span className="text-[11px] px-1.5 py-0.5 rounded bg-blue-500/15 text-[#1677ff] dark:text-[#69b1ff] font-medium shrink-0">
