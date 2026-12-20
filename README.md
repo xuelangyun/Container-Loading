@@ -122,6 +122,7 @@ CGO_ENABLED=0 go test -count=1 ./... && go vet ./... && go build -trimpath -o pa
 ## 文档索引
 
 - [AI 开发执行规范（AGENTS.md）](./AGENTS.md)
+- [智能装箱算法专项设计 v2.4](./docs/04-智能装箱算法专项设计.md)
 - [UI 交互与三维动画专项设计 v2.3](./docs/UI交互与三维动画专项设计_v2.3.md)
 - [集装箱装箱系统功能设计方案 v2](./docs/集装箱装箱系统-功能设计方案-v2.md)
 - [集装箱装箱系统功能设计方案 v1.1](./docs/集装箱装箱系统-功能设计方案-v1.1.md)

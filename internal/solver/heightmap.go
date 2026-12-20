@@ -8,6 +8,12 @@ import (
 	"container-packing/internal/validator"
 )
 
+const gridCellSizeMm = 500
+
+type gridKey struct {
+	cx, cy, cz int
+}
+
 // placedBox 求解过程中已装入箱内的轻量货物结构。
 type placedBox struct {
 	item      expandedItem
@@ -25,41 +31,134 @@ type supLink struct {
 	area int64
 }
 
-// boxIndex 按顶面 Z 高度与 TOP 货物维护轻量索引，加速支撑与 E04 检查。
+// boxIndex 使用 Uniform Grid（§31.2）+ 顶面 Z 索引 + TOP 索引，加速碰撞、支撑、接触面与可达性查询。
 type boxIndex struct {
-	boxes  []placedBox
-	byTopZ map[int][]int
-	topIDs []int // 所有 LevelTop 货物的索引
+	boxes      []placedBox
+	byTopZ     map[int][]int
+	topIDs     []int
+	grid       map[gridKey][]int
+	visitStamp int
+	visited    []int
 }
 
 func newBoxIndex(capHint int) *boxIndex {
-	return &boxIndex{
-		boxes:  make([]placedBox, 0, capHint),
-		byTopZ: make(map[int][]int, 32),
-		topIDs: make([]int, 0, 16),
+	if capHint < 16 {
+		capHint = 16
 	}
+	return &boxIndex{
+		boxes:   make([]placedBox, 0, capHint),
+		byTopZ:  make(map[int][]int, 32),
+		topIDs:  make([]int, 0, 16),
+		grid:    make(map[gridKey][]int, 64),
+		visited: make([]int, 0, capHint),
+	}
+}
+
+func (idx *boxIndex) Clone() *boxIndex {
+	boxes := make([]placedBox, len(idx.boxes))
+	for i := range idx.boxes {
+		b := idx.boxes[i]
+		if len(b.supCounts) > 0 {
+			sc := make([]supLink, len(b.supCounts))
+			copy(sc, b.supCounts)
+			b.supCounts = sc
+		}
+		boxes[i] = b
+	}
+	byTopZ := make(map[int][]int, len(idx.byTopZ))
+	for k, v := range idx.byTopZ {
+		cp := make([]int, len(v))
+		copy(cp, v)
+		byTopZ[k] = cp
+	}
+	topIDs := make([]int, len(idx.topIDs))
+	copy(topIDs, idx.topIDs)
+	grid := make(map[gridKey][]int, len(idx.grid))
+	for k, v := range idx.grid {
+		cp := make([]int, len(v))
+		copy(cp, v)
+		grid[k] = cp
+	}
+	return &boxIndex{
+		boxes:   boxes,
+		byTopZ:  byTopZ,
+		topIDs:  topIDs,
+		grid:    grid,
+		visited: make([]int, len(boxes)),
+	}
+}
+
+func cellRange(start, length int) (int, int) {
+	if length <= 0 {
+		c := start / gridCellSizeMm
+		return c, c
+	}
+	return start / gridCellSizeMm, (start + length - 1) / gridCellSizeMm
 }
 
 func (idx *boxIndex) Add(b placedBox) int {
 	id := len(idx.boxes)
 	idx.boxes = append(idx.boxes, b)
+	idx.visited = append(idx.visited, 0)
+
 	topZ := b.z + b.h
 	idx.byTopZ[topZ] = append(idx.byTopZ[topZ], id)
 	if b.item.LevelTag == model.LevelTop {
 		idx.topIDs = append(idx.topIDs, id)
 	}
+
+	cx1, cx2 := cellRange(b.x, b.l)
+	cy1, cy2 := cellRange(b.y, b.w)
+	cz1, cz2 := cellRange(b.z, b.h)
+	for cx := cx1; cx <= cx2; cx++ {
+		for cy := cy1; cy <= cy2; cy++ {
+			for cz := cz1; cz <= cz2; cz++ {
+				k := gridKey{cx, cy, cz}
+				idx.grid[k] = append(idx.grid[k], id)
+			}
+		}
+	}
 	return id
 }
 
-// HasOverlap 检查候选长方体是否与任何已装货物发生 3D 正体积重叠（E02）。
+func (idx *boxIndex) nextStamp() int {
+	idx.visitStamp++
+	if idx.visitStamp == 0 {
+		for i := range idx.visited {
+			idx.visited[i] = 0
+		}
+		idx.visitStamp = 1
+	}
+	return idx.visitStamp
+}
+
+// HasOverlap 使用 Uniform Grid 检查候选长方体是否与任何已装货物发生 3D 正体积重叠（E02）。
 func (idx *boxIndex) HasOverlap(x, y, z, l, w, h int) bool {
+	if len(idx.boxes) == 0 {
+		return false
+	}
 	x2, y2, z2 := x+l, y+w, z+h
-	for i := range idx.boxes {
-		b := &idx.boxes[i]
-		if b.x < x2 && b.x+b.l > x &&
-			b.y < y2 && b.y+b.w > y &&
-			b.z < z2 && b.z+b.h > z {
-			return true
+	cx1, cx2 := cellRange(x, l)
+	cy1, cy2 := cellRange(y, w)
+	cz1, cz2 := cellRange(z, h)
+	stamp := idx.nextStamp()
+
+	for cx := cx1; cx <= cx2; cx++ {
+		for cy := cy1; cy <= cy2; cy++ {
+			for cz := cz1; cz <= cz2; cz++ {
+				for _, id := range idx.grid[gridKey{cx, cy, cz}] {
+					if idx.visited[id] == stamp {
+						continue
+					}
+					idx.visited[id] = stamp
+					b := &idx.boxes[id]
+					if b.x < x2 && b.x+b.l > x &&
+						b.y < y2 && b.y+b.w > y &&
+						b.z < z2 && b.z+b.h > z {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -92,10 +191,11 @@ func (idx *boxIndex) ViolatesStrictTop(x, y, z, l, w, h int, level model.LevelTa
 	return false
 }
 
-// CheckSupport 检查 E03（支撑率）、E05（BOTTOM 支撑类型）、E10（重心凸包），并返回支撑边列表。
-func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules model.RuleConfig) ([]supLink, bool) {
+// CheckSupport 检查 E03（支撑率）、E05（BOTTOM 支撑类型）、E10（重心凸包），
+// 返回支撑边列表、实际支撑率 [0,1] 与是否通过。
+func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules model.RuleConfig) ([]supLink, float64, bool) {
 	if z == 0 {
-		return nil, true
+		return nil, 1.0, true
 	}
 	tol := rules.ToleranceMm
 	if tol < 0 {
@@ -114,11 +214,11 @@ func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules
 			if rx2 > rx1 && ry2 > ry1 {
 				// E04: TOP 上方不可支撑
 				if b.item.LevelTag == model.LevelTop {
-					return nil, false
+					return nil, 0, false
 				}
 				// E05: BOTTOM 只能由 BOTTOM 支撑
 				if level == model.LevelBottom && b.item.LevelTag != model.LevelBottom {
-					return nil, false
+					return nil, 0, false
 				}
 				area := int64(rx2-rx1) * int64(ry2-ry1)
 				links = append(links, supLink{idx: sid, area: area})
@@ -127,14 +227,14 @@ func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules
 		}
 	}
 	if len(links) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
 
 	unionArea := validator.UnionRectArea(rects)
 	baseArea := int64(l) * int64(w)
 	ratio := float64(unionArea) / float64(baseArea)
 	if ratio+1e-9 < rules.MinSupportRatio {
-		return nil, false
+		return nil, ratio, false
 	}
 
 	// E10: 底面中心必须在支撑凸包内
@@ -142,11 +242,114 @@ func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules
 		cx := float64(x) + float64(l)/2.0
 		cy := float64(y) + float64(w)/2.0
 		if !centerInRectsConvexHull(cx, cy, rects) {
-			return nil, false
+			return nil, ratio, false
 		}
 	}
 
-	return links, true
+	return links, ratio, true
+}
+
+// contactMetrics 候选位置局部贴合与对齐特征（§21.4 - §21.6）。
+type contactMetrics struct {
+	wallScore     float64 // [0,1] 贴箱壁或已有货物侧面的比例
+	sameTypeScore float64 // [0,1] 与同类同朝向货物侧面贴合比例
+	rowScore      float64 // [0,1] 与邻近货物形成整齐排/顶面平齐的比例
+}
+
+// ComputeContactMetrics 基于 Uniform Grid 快速计算候选位置与有效箱壁及邻近货物的贴合度。
+func (idx *boxIndex) ComputeContactMetrics(x, y, z, l, w, h int, code string, orient model.Orientation, b effectiveBounds) contactMetrics {
+	totalSideArea := float64(2*int64(l)*int64(h) + 2*int64(w)*int64(h))
+	if totalSideArea <= 0 {
+		return contactMetrics{}
+	}
+	var wallArea int64
+	var sameArea int64
+	alignHits := 0
+
+	// 有效箱壁贴合
+	if x == b.minX {
+		wallArea += int64(w) * int64(h)
+	}
+	if y == b.minY {
+		wallArea += int64(l) * int64(h)
+	}
+	if y+w == b.maxY {
+		wallArea += int64(l) * int64(h)
+	}
+
+	// 查询扩展 1mm 的邻接网格，寻找面接触的已有货物
+	x2, y2, z2 := x+l, y+w, z+h
+	cx1, cx2 := cellRange(maxInt(0, x-1), l+2)
+	cy1, cy2 := cellRange(maxInt(0, y-1), w+2)
+	cz1, cz2 := cellRange(maxInt(0, z-1), h+2)
+	stamp := idx.nextStamp()
+
+	for cx := cx1; cx <= cx2; cx++ {
+		for cy := cy1; cy <= cy2; cy++ {
+			for cz := cz1; cz <= cz2; cz++ {
+				for _, id := range idx.grid[gridKey{cx, cy, cz}] {
+					if idx.visited[id] == stamp {
+						continue
+					}
+					idx.visited[id] = stamp
+					nb := &idx.boxes[id]
+					nbx2, nby2, nbz2 := nb.x+nb.l, nb.y+nb.w, nb.z+nb.h
+					oz := minInt(z2, nbz2) - maxInt(z, nb.z)
+					if oz <= 0 {
+						continue
+					}
+
+					var faceArea int64
+					// X 方向面接触
+					if nb.x == x2 || nbx2 == x {
+						oy := minInt(y2, nby2) - maxInt(y, nb.y)
+						if oy > 0 {
+							faceArea = int64(oy) * int64(oz)
+						}
+					} else if nb.y == y2 || nby2 == y {
+						// Y 方向面接触
+						ox := minInt(x2, nbx2) - maxInt(x, nb.x)
+						if ox > 0 {
+							faceArea = int64(ox) * int64(oz)
+						}
+					}
+					if faceArea > 0 {
+						wallArea += faceArea
+						if nb.item.Code == code && nb.orient == orient {
+							sameArea += faceArea
+						}
+						if nb.z == z && nbz2 == z2 {
+							alignHits++
+						}
+						if nb.x == x && nbx2 == x2 {
+							alignHits++
+						}
+						if nb.y == y && nby2 == y2 {
+							alignHits++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	ws := float64(wallArea) / totalSideArea
+	if ws > 1.0 {
+		ws = 1.0
+	}
+	ss := float64(sameArea) / totalSideArea
+	if ss > 1.0 {
+		ss = 1.0
+	}
+	rs := float64(alignHits) / 4.0
+	if rs > 1.0 {
+		rs = 1.0
+	}
+	return contactMetrics{
+		wallScore:     ws,
+		sameTypeScore: ss,
+		rowScore:      rs,
+	}
 }
 
 type hullPt struct{ x, y float64 }

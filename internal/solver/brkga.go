@@ -14,14 +14,69 @@ import (
 )
 
 type individual struct {
-	keys       []float64 // 前 n 个为排序键，后 n 个为朝向键
-	cand       multiBoxCandidate
-	evaluated  bool
+	keys      []float64 // 前 n 个为排序键，后 n 个为朝向键
+	cand      multiBoxCandidate
+	evaluated bool
 }
 
-// Solve 是 v2.0 求解器统一入口：
-// 支持 VOLUME/VALUE 目标、SINGLE/MULTI 模式、TIME/EVALUATIONS 确定性预算模式，
-// 并在返回前强制通过独立 Validator 门禁校验（D23）。
+// adaptiveConfig 根据 §30 自适应调度生成的本次求解运行配置。
+type adaptiveConfig struct {
+	popSize           int
+	maxGen            int
+	stagnationLimit   int
+	enableLocalSearch bool
+}
+
+func selectAdaptiveConfig(n int, skuCount int, params model.SolveParams) adaptiveConfig {
+	popSize := params.PopulationSize
+	maxGen := params.MaxGenerations
+	enableLS := true
+
+	switch {
+	case n <= 30:
+		if popSize <= 0 {
+			popSize = 24
+		}
+		if maxGen <= 0 {
+			maxGen = 50
+		}
+	case n <= 200:
+		if popSize <= 0 {
+			popSize = 24
+		}
+		if maxGen <= 0 {
+			maxGen = 60
+		}
+	case n <= 1000:
+		if popSize <= 0 {
+			popSize = 16
+		}
+		if maxGen <= 0 {
+			maxGen = 35
+		}
+	default:
+		if popSize <= 0 {
+			popSize = 10
+		}
+		if maxGen <= 0 {
+			maxGen = 15
+		}
+		if n > 5000 && skuCount <= 20 {
+			enableLS = false
+		}
+	}
+
+	return adaptiveConfig{
+		popSize:           popSize,
+		maxGen:            maxGen,
+		stagnationLimit:   12,
+		enableLocalSearch: enableLS,
+	}
+}
+
+// Solve 是 v2.4 智能装箱算法求解器统一入口：
+// 组合输入预处理 + S01-S08 多策略贪心 + EP/EMS 混合候选空间 + 事务型同类成块 +
+// BRKGA 进化搜索 + 局部搜索/空间回填/MUST 保护 + 多箱重平衡/末箱消除 + 依赖图拓扑排序 + 独立校验门禁。
 func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 	startTime := time.Now()
 
@@ -47,20 +102,21 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			params.MaxItemsPerStep = 12
 		}
 	}
-	popSize := params.PopulationSize
-	if popSize <= 0 {
-		popSize = 24
-	}
-	maxGen := params.MaxGenerations
-	if maxGen <= 0 {
-		maxGen = 60
-	}
 
-	// 1. 预处理与展开
+	// 1. 预处理与展开（§9）
 	expanded, impossible := preprocessItems(req.Container, req.Rules, req.Items)
 	n := len(expanded)
 	multiBox := params.Mode == "MULTI" && params.MaxContainers > 1
 	baseSeed := parseSeed(params.Seed)
+
+	// 统计不同 SKU 数量与原始属性索引，用于自适应调度与局部搜索还原（§30.6）
+	origByCode := make(map[string]expandedItem, 32)
+	for _, it := range expanded {
+		if _, ok := origByCode[it.Code]; !ok {
+			origByCode[it.Code] = it
+		}
+	}
+	cfg := selectAdaptiveConfig(n, len(origByCode), params)
 
 	// 全部必然不可装时直接返回空方案（合法且数量守恒）
 	if n == 0 {
@@ -68,8 +124,8 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		return buildFinalResult(req, nil, impossible, rep, "OPTIMAL", false, 0, 0, time.Since(startTime).Milliseconds()), nil
 	}
 
-	// 2. 确定性多策略启发式初始解（保证即使在极短时间预算下也能产出高质量合法解）
-	strategies := buildHeuristicOrders(expanded, params.Objective)
+	// 2. S01–S08 确定性多策略启发式初始解（§20，保证 Anytime 尽快产出高质量合法解）
+	strategies := buildHeuristicOrders(expanded, req.Container, params.Objective, baseSeed)
 	var bestCand *multiBoxCandidate
 	evalCount := 0
 	stopReason := "OPTIMAL"
@@ -115,7 +171,8 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		})
 	}
 
-	// 先评估确定性启发式策略
+	// 评估 S01-S08 启发式策略
+	heuristicRank := make([]individual, 0, len(strategies))
 	for _, ord := range strategies {
 		if exceeded, reason := budgetExceeded(); exceeded {
 			stopReason = reason
@@ -127,26 +184,27 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			break
 		}
 		evalCount++
+		heuristicRank = append(heuristicRank, individual{
+			keys:      encodeOrderToKeys(expanded, ord),
+			cand:      cand,
+			evaluated: true,
+		})
 		if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
 			cCopy := cand
 			bestCand = &cCopy
 			emitProgress(0, true)
 		}
-		// 如果已经全部装入且单箱或理论最优箱数，提前收敛
 		if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
 			stopReason = "OPTIMAL"
 			break
 		}
 	}
 
-	// 3. BRKGA 进化搜索（仅在未达到全部单箱装满且仍有预算时执行）
+	// 3. BRKGA 遗传算法进化搜索（§23：融合启发式种子个体 + 随机个体）
 	genDone := 0
 	if bestCand != nil && !(len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1) {
 		if exceeded, reason := budgetExceeded(); !exceeded {
-			// 大规模算例缩减种群以控制每代耗时
-			if n > 800 && popSize > 12 {
-				popSize = 12
-			}
+			popSize := cfg.popSize
 			eliteCount := popSize / 5
 			if eliteCount < 2 {
 				eliteCount = 2
@@ -156,38 +214,50 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 				mutantCount = 2
 			}
 
-			// 初始化确定性种群（每个个体由 seed + gen + idx 唯一决定）
+			// 初始化确定性种群：注入前几个启发式解编码（§20.10）+ 确定性随机个体
 			pop := make([]individual, popSize)
-			for i := 0; i < popSize; i++ {
+			seedInject := minInt(len(heuristicRank), eliteCount)
+			sort.SliceStable(heuristicRank, func(i, j int) bool {
+				return isBetterSolution(heuristicRank[i].cand.metrics, heuristicRank[j].cand.metrics, params.Objective, multiBox)
+			})
+			for i := 0; i < seedInject; i++ {
+				pop[i] = heuristicRank[i]
+			}
+			for i := seedInject; i < popSize; i++ {
 				rng := rand.New(rand.NewSource(deriveSeed(baseSeed, 0, i)))
 				pop[i] = randomIndividual(rng, n)
 			}
 
 			stagnation := 0
-			for gen := 1; gen <= maxGen; gen++ {
+			for gen := 1; gen <= cfg.maxGen; gen++ {
 				if exceeded, reason := budgetExceeded(); exceeded {
 					stopReason = reason
 					break
 				}
 				genDone = gen
 
-				// 并行评估本代所有个体（确定性解码，结果按个体下标归并）
-				evalThisGen := popSize
-				if params.BudgetMode == "EVALUATIONS" && evalCount+evalThisGen > maxEvals {
-					evalThisGen = maxEvals - evalCount
+				// 计算本代待评估个体数（已评估的精英直接复用）
+				pendingIdx := make([]int, 0, popSize)
+				for i := 0; i < popSize; i++ {
+					if !pop[i].evaluated {
+						pendingIdx = append(pendingIdx, i)
+					}
 				}
-				if evalThisGen <= 0 {
-					stopReason = "MAX_EVALUATIONS"
-					break
+				if params.BudgetMode == "EVALUATIONS" {
+					rem := maxEvals - evalCount
+					if rem <= 0 {
+						stopReason = "MAX_EVALUATIONS"
+						break
+					}
+					if len(pendingIdx) > rem {
+						pendingIdx = pendingIdx[:rem]
+					}
 				}
 
 				var wg sync.WaitGroup
-				for i := 0; i < evalThisGen; i++ {
-					if pop[i].evaluated {
-						continue
-					}
+				for _, idx := range pendingIdx {
 					wg.Add(1)
-					go func(idx int) {
+					go func(i int) {
 						defer wg.Done()
 						if req.WorkerSemaphore != nil {
 							select {
@@ -197,13 +267,13 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 								return
 							}
 						}
-						ord, opref := decodeChromosome(expanded, pop[idx].keys)
+						ord, opref := decodeChromosome(expanded, pop[i].keys)
 						cand, ok := decodeMultiBox(ctx, req.Container, req.Rules, ord, opref, params.MaxContainers, params.BlockBuild, params.MaxItemsPerStep)
 						if ok {
-							pop[idx].cand = cand
-							pop[idx].evaluated = true
+							pop[i].cand = cand
+							pop[i].evaluated = true
 						}
-					}(i)
+					}(idx)
 				}
 				wg.Wait()
 
@@ -213,13 +283,13 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 				}
 
 				improved := false
-				for i := 0; i < evalThisGen; i++ {
-					if !pop[i].evaluated {
+				for _, idx := range pendingIdx {
+					if !pop[idx].evaluated {
 						continue
 					}
 					evalCount++
-					if isBetterSolution(pop[i].cand.metrics, bestCand.metrics, params.Objective, multiBox) {
-						cCopy := pop[i].cand
+					if isBetterSolution(pop[idx].cand.metrics, bestCand.metrics, params.Objective, multiBox) {
+						cCopy := pop[idx].cand
 						bestCand = &cCopy
 						improved = true
 					}
@@ -238,13 +308,13 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 					stopReason = "OPTIMAL"
 					break
 				}
-				if stagnation >= 12 {
+				if stagnation >= cfg.stagnationLimit {
 					stopReason = "STAGNATION"
 					break
 				}
 
-				// 排序并生成下一代（精英保留 + 偏置交叉 + 变异）
-				sort.SliceStable(pop[:evalThisGen], func(i, j int) bool {
+				// 排序并生成下一代（精英保留 + 0.7 偏置交叉 + 随机变异）
+				sort.SliceStable(pop, func(i, j int) bool {
 					if !pop[i].evaluated {
 						return false
 					}
@@ -285,8 +355,17 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		return nil, errors.New("未生成任何合法装箱候选方案")
 	}
 
-	// 4. 独立 Validator 最终门禁校验（D23：非法候选不得输出）
-	unplacedList := buildUnplacedSummary(impossible, bestCand.unplaced, params.MaxContainers, len(bestCand.plans), stopReason)
+	// 4. 局部搜索、剩余空间回填与 MUST 替换优化（§24 & §28.4）
+	if cfg.enableLocalSearch && ctx.Err() == nil && len(bestCand.unplaced) > 0 {
+		lsImproved := improveCandidateLocalSearch(ctx, req.Container, req.Rules, *bestCand, origByCode, params.Objective, params.MaxItemsPerStep, multiBox)
+		if isBetterSolution(lsImproved.metrics, bestCand.metrics, params.Objective, multiBox) {
+			bestCand = &lsImproved
+			emitProgress(genDone, true)
+		}
+	}
+
+	// 5. 独立 Validator 最终门禁校验（§35 / D23：非法候选不得输出）
+	unplacedList := buildUnplacedSummary(impossible, bestCand.unplaced, bestCand.rejections, params.MaxContainers, len(bestCand.plans), stopReason)
 	partial := stopReason == "CANCELED" || (stopReason == "TIME_LIMIT" && len(bestCand.unplaced) > 0)
 
 	setReport, planReports := validator.ValidateSolutionSet(
@@ -296,7 +375,6 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		return nil, fmt.Errorf("求解结果未通过独立校验门禁（%d 个错误）", setReport.ErrorCount)
 	}
 
-	// 填充每个箱的权威校验统计摘要
 	for i := range bestCand.plans {
 		if planReports[i].Summary != nil {
 			bestCand.plans[i].Summary = *planReports[i].Summary
@@ -360,113 +438,19 @@ func buildFinalResult(
 	}
 }
 
-// buildHeuristicOrders 生成 3 组确定性业务启发式初始排序（MUST -> BOTTOM -> ANY -> TOP，按体积/价值/重量排序）。
-func buildHeuristicOrders(items []expandedItem, objective string) [][]expandedItem {
-	levelRank := func(l model.LevelTag) int {
-		switch l {
-		case model.LevelBottom:
-			return 0
-		case model.LevelAny:
-			return 1
-		case model.LevelTop:
-			return 2
-		default:
-			return 1
-		}
+func encodeOrderToKeys(base, ord []expandedItem) []float64 {
+	n := len(base)
+	keys := make([]float64, 2*n)
+	posMap := make(map[string]int, n)
+	for i, it := range ord {
+		posMap[model.FormatItemUID(it.Code, it.ItemNo)] = i
 	}
-	prioRank := func(p model.Priority) int {
-		if p == model.PriorityMust {
-			return 0
-		}
-		return 1
+	for i, it := range base {
+		pos := posMap[model.FormatItemUID(it.Code, it.ItemNo)]
+		keys[i] = float64(pos) / float64(maxInt(1, n))
+		keys[n+i] = 0.0
 	}
-
-	makeCopy := func() []expandedItem {
-		cp := make([]expandedItem, len(items))
-		copy(cp, items)
-		return cp
-	}
-
-	// 策略1：优先级 -> 层级 -> 体积降序（同种货物聚在一起利于成块）
-	s1 := makeCopy()
-	sort.SliceStable(s1, func(i, j int) bool {
-		a, b := s1[i], s1[j]
-		if prioRank(a.Priority) != prioRank(b.Priority) {
-			return prioRank(a.Priority) < prioRank(b.Priority)
-		}
-		if levelRank(a.LevelTag) != levelRank(b.LevelTag) {
-			return levelRank(a.LevelTag) < levelRank(b.LevelTag)
-		}
-		if objective == "VALUE" {
-			va, vb := int64(0), int64(0)
-			if a.ValueMinor != nil {
-				va = *a.ValueMinor
-			}
-			if b.ValueMinor != nil {
-				vb = *b.ValueMinor
-			}
-			if va != vb {
-				return va > vb
-			}
-		}
-		volA := int64(a.OrigL) * int64(a.OrigW) * int64(a.OrigH)
-		volB := int64(b.OrigL) * int64(b.OrigW) * int64(b.OrigH)
-		if volA != volB {
-			return volA > volB
-		}
-		if a.Code != b.Code {
-			return a.Code < b.Code
-		}
-		return a.ItemNo < b.ItemNo
-	})
-
-	// 策略2：优先级 -> 层级 -> 底面积降序 -> 重量降序
-	s2 := makeCopy()
-	sort.SliceStable(s2, func(i, j int) bool {
-		a, b := s2[i], s2[j]
-		if prioRank(a.Priority) != prioRank(b.Priority) {
-			return prioRank(a.Priority) < prioRank(b.Priority)
-		}
-		if levelRank(a.LevelTag) != levelRank(b.LevelTag) {
-			return levelRank(a.LevelTag) < levelRank(b.LevelTag)
-		}
-		areaA := int64(a.OrigL) * int64(a.OrigW)
-		areaB := int64(b.OrigL) * int64(b.OrigW)
-		if areaA != areaB {
-			return areaA > areaB
-		}
-		wa, wb := int64(0), int64(0)
-		if a.WeightG != nil {
-			wa = *a.WeightG
-		}
-		if b.WeightG != nil {
-			wb = *b.WeightG
-		}
-		if wa != wb {
-			return wa > wb
-		}
-		return a.ItemNo < b.ItemNo
-	})
-
-	// 策略3：按货物类型分组（优先最大边降序）
-	s3 := makeCopy()
-	sort.SliceStable(s3, func(i, j int) bool {
-		a, b := s3[i], s3[j]
-		if prioRank(a.Priority) != prioRank(b.Priority) {
-			return prioRank(a.Priority) < prioRank(b.Priority)
-		}
-		if levelRank(a.LevelTag) != levelRank(b.LevelTag) {
-			return levelRank(a.LevelTag) < levelRank(b.LevelTag)
-		}
-		maxA := maxInt(a.OrigL, maxInt(a.OrigW, a.OrigH))
-		maxB := maxInt(b.OrigL, maxInt(b.OrigW, b.OrigH))
-		if maxA != maxB {
-			return maxA > maxB
-		}
-		return a.ItemNo < b.ItemNo
-	})
-
-	return [][]expandedItem{s1, s2, s3}
+	return keys
 }
 
 func deriveSeed(base int64, gen, idx int) int64 {
@@ -514,7 +498,6 @@ func decodeChromosome(items []expandedItem, keys []float64) ([]expandedItem, []f
 	}
 	sort.SliceStable(idxs, func(i, j int) bool {
 		a, b := items[idxs[i]], items[idxs[j]]
-		// 保持 MUST 优先、BOTTOM 优先、TOP 靠后的宏观顺序，局部由随机键微调
 		if (a.Priority == model.PriorityMust) != (b.Priority == model.PriorityMust) {
 			return a.Priority == model.PriorityMust
 		}

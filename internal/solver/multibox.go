@@ -3,6 +3,7 @@ package solver
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 
 	"container-packing/internal/model"
@@ -12,14 +13,15 @@ import (
 type multiBoxCandidate struct {
 	plans      []model.Plan
 	unplaced   []expandedItem
+	rejections map[string]*rejectStats
 	metrics    fitnessMetrics
 	totalVol   int64
 	totalWtG   int64
 	totalValM  int64
 }
 
-// decodeMultiBox 支持单箱(maxContainers=1)与多箱(maxContainers>1)解码，含末箱回填（§9.6）。
-// 跨箱过程中所有 expandedItem 保留其全局唯一 ItemNo，不会在第二箱重置。
+// decodeMultiBox 支持单箱(maxContainers=1)与多箱(maxContainers>1)解码，
+// 含 §29.5 多箱重平衡与 §29.6 末箱消除（带完整回滚与 Validator 复检）。
 func decodeMultiBox(
 	ctx context.Context,
 	c model.ContainerType,
@@ -37,10 +39,7 @@ func decodeMultiBox(
 	remaining := ordered
 	remPref := orientPref
 	plans := make([]model.Plan, 0, maxContainers)
-
-	var sumVol, sumWtG, sumValM, sumTopWaste int64
-	sumMust, sumPlaced, sumSteps, mustBoxSum := 0, 0, 0, 0
-	sumCogOff := 0.0
+	mergedRej := make(map[string]*rejectStats)
 
 	for boxNo := 1; boxNo <= maxContainers && len(remaining) > 0; boxNo++ {
 		if ctx.Err() != nil {
@@ -50,8 +49,19 @@ func decodeMultiBox(
 		if !ok {
 			return multiBoxCandidate{}, false
 		}
+		for code, rs := range out.rejections {
+			dst := mergedRej[code]
+			if dst == nil {
+				dst = &rejectStats{}
+				mergedRej[code] = dst
+			}
+			dst.overweight += rs.overweight
+			dst.ruleConflict += rs.ruleConflict
+			dst.unreachable += rs.unreachable
+			dst.noSpace += rs.noSpace
+		}
 		if len(out.placements) == 0 {
-			// 当前空箱无法装入任何货物，立即停止开箱（第 11 阶段验收标准）
+			// 当前空箱无法装入任何货物，立即停止开箱（§29.3）
 			break
 		}
 
@@ -61,133 +71,207 @@ func decodeMultiBox(
 			Rules:       r,
 			Placements:  out.placements,
 		})
-		sumVol += out.totalVolMm3
-		sumWtG += out.totalWeightG
-		sumValM += out.totalValMin
-		sumTopWaste += out.topWastedVol
-		sumMust += out.mustPlaced
-		sumPlaced += len(out.placements)
-		sumSteps += out.stepCount
-		sumCogOff += out.cogOffset
-		for _, p := range out.placements {
-			if p.Priority == model.PriorityMust {
-				mustBoxSum += boxNo
-			}
-		}
 
 		remaining = out.unplaced
-		remPref = nil // 后续箱使用默认朝向偏好
+		remPref = nil
 	}
 
-	// §9.6 末箱回填：当存在 >=2 箱且末箱利用率较低（<35%）时，尝试将末箱货物回填至前序箱
-	if len(plans) >= 2 {
+	cand := recomputeMultiBoxCandidate(c, r, plans, remaining, mergedRej)
+
+	// §29.6 末箱消除 + §29.5 多箱重平衡：当存在 >=2 箱且末箱利用率较低(<45%)时尝试减少箱数
+	if len(cand.plans) >= 2 && ctx.Err() == nil {
+		origByCode := make(map[string]expandedItem, 32)
+		for _, it := range ordered {
+			if _, ok := origByCode[it.Code]; !ok {
+				origByCode[it.Code] = it
+			}
+		}
 		cVol := c.VolumeMm3()
-		lastIdx := len(plans) - 1
+		lastIdx := len(cand.plans) - 1
 		var lastVol int64
-		for _, p := range plans[lastIdx].Placements {
+		for _, p := range cand.plans[lastIdx].Placements {
 			lastVol += int64(p.L) * int64(p.W) * int64(p.H)
 		}
-		if cVol > 0 && float64(lastVol)/float64(cVol) < 0.35 && len(plans[lastIdx].Placements) <= 40 {
-			tryBackfillLastContainer(c, r, plans, maxItemsPerStep)
-			// 如果末箱被清空，移除末箱
-			if len(plans[lastIdx].Placements) == 0 {
-				plans = plans[:lastIdx]
+		if cVol > 0 && float64(lastVol)/float64(cVol) < 0.45 && len(cand.plans[lastIdx].Placements) <= 60 {
+			if eliminated, ok := tryEliminateLastContainer(c, r, cand, origByCode, maxItemsPerStep); ok {
+				cand = eliminated
+			} else if rebalanced, ok := tryRebalanceLastTwoContainers(ctx, c, r, cand, origByCode, blockBuild, maxItemsPerStep); ok {
+				cand = rebalanced
 			}
 		}
 	}
 
-	avgCog := 0.0
-	if len(plans) > 0 {
-		avgCog = sumCogOff / float64(len(plans))
-	}
-
-	return multiBoxCandidate{
-		plans:     plans,
-		unplaced:  remaining,
-		totalVol:  sumVol,
-		totalWtG:  sumWtG,
-		totalValM: sumValM,
-		metrics: fitnessMetrics{
-			valid:          true,
-			placedMust:     sumMust,
-			totalVolMm3:    sumVol,
-			totalValMinor:  sumValM,
-			placedCount:    sumPlaced,
-			containerCount: len(plans),
-			mustBoxSum:     mustBoxSum,
-			cogOffset:      avgCog,
-			topWastedVol:   sumTopWaste,
-			stepCount:      sumSteps,
-		},
-	}, true
+	return cand, true
 }
 
-// tryBackfillLastContainer 尝试把最后一箱中的件安全回填到前面各箱（带完整 E08 + Validator 复检）。
-func tryBackfillLastContainer(c model.ContainerType, r model.RuleConfig, plans []model.Plan, maxItemsPerStep int) {
-	lastIdx := len(plans) - 1
-	keptLast := make([]model.Placement, 0, len(plans[lastIdx].Placements))
+// tryEliminateLastContainer 实现 §29.6 末箱消除算法：
+// 取出末箱全部货物并按体积降序尝试插入前序箱，若全部成功且每箱通过独立校验，则消除末箱；
+// 若任一件失败，完整回滚至原方案（ALG-T049）。
+func tryEliminateLastContainer(
+	c model.ContainerType,
+	r model.RuleConfig,
+	base multiBoxCandidate,
+	origByCode map[string]expandedItem,
+	maxItemsPerStep int,
+) (multiBoxCandidate, bool) {
+	if len(base.plans) < 2 {
+		return base, false
+	}
+	trial := cloneMultiBoxCandidate(base)
+	lastIdx := len(trial.plans) - 1
+	lastItems := make([]model.Placement, len(trial.plans[lastIdx].Placements))
+	copy(lastItems, trial.plans[lastIdx].Placements)
 
-	for _, p := range plans[lastIdx].Placements {
-		moved := false
-		for targetIdx := 0; targetIdx < lastIdx && !moved; targetIdx++ {
-			st := newDecodeState(c, r, len(plans[targetIdx].Placements)+1)
-			for _, ep := range plans[targetIdx].Placements {
-				it := expandedItem{
-					Code: ep.ItemCode, ItemNo: ep.ItemNo,
-					WeightG: ep.WeightG, MaxLoadG: ep.MaxLoadG, ValueMinor: ep.ValueMinor,
-					LevelTag: ep.LevelTag, Priority: ep.Priority, GroupCode: ep.GroupCode, UnloadSeq: ep.UnloadSeq,
-				}
-				st.commitPlace(it, orientCandidate{Orient: ep.Orient, L: ep.L, W: ep.W, H: ep.H}, ep.X, ep.Y, ep.Z)
+	// 按体积降序（难装优先）尝试插入前序箱
+	sort.SliceStable(lastItems, func(i, j int) bool {
+		vi := int64(lastItems[i].L) * int64(lastItems[i].W) * int64(lastItems[i].H)
+		vj := int64(lastItems[j].L) * int64(lastItems[j].W) * int64(lastItems[j].H)
+		if vi != vj {
+			return vi > vj
+		}
+		return lastItems[i].Seq < lastItems[j].Seq
+	})
+
+	// 预先为前序箱构建 decodeState
+	states := make([]*decodeState, lastIdx)
+	modified := make([]bool, lastIdx)
+	for i := 0; i < lastIdx; i++ {
+		st, ok := rebuildDecodeStateFromPlan(c, r, trial.plans[i].Placements, 1)
+		if !ok {
+			return base, false
+		}
+		states[i] = st
+	}
+
+	for _, p := range lastItems {
+		it := placementToExpanded(p, origByCode)
+		placed := false
+
+		for ti := 0; ti < lastIdx && !placed; ti++ {
+			st := states[ti]
+			if st.maxWeightG > 0 && it.WeightG != nil && st.totalWeightG+*it.WeightG > st.maxWeightG {
+				continue
 			}
-			candIt := expandedItem{
-				Code: p.ItemCode, ItemNo: p.ItemNo,
-				WeightG: p.WeightG, MaxLoadG: p.MaxLoadG, ValueMinor: p.ValueMinor,
-				LevelTag: p.LevelTag, Priority: p.Priority, GroupCode: p.GroupCode, UnloadSeq: p.UnloadSeq,
-			}
-			cand := orientCandidate{Orient: p.Orient, L: p.L, W: p.W, H: p.H}
-			st.eps.Sort()
-			for _, pt := range st.eps.pts {
-				if st.canPlaceAt(candIt, cand, pt.X, pt.Y, pt.Z) {
-					st.commitPlace(candIt, cand, pt.X, pt.Y, pt.Z)
-					newPl, _ := assignSeqAndSteps(st.idx.boxes, maxItemsPerStep)
-					rep := validator.ValidatePlan(c, r, newPl, nil)
-					if rep.Valid {
-						plans[targetIdx].Placements = newPl
-						moved = true
-						break
+			bestScore := -math.MaxFloat64
+			bestFound := false
+			var bestPt Point3i
+			var bestCand orientCandidate
+			var bestLinks []supLink
+			var bestLoad map[int]float64
+
+			for _, cand := range it.Orientations {
+				pts := st.collectHybridCandidates(cand, 128)
+				for _, pt := range pts {
+					if !st.canPlaceAt(it, cand, pt.X, pt.Y, pt.Z) {
+						continue
+					}
+					sc := st.scoreCandidate(it, cand, pt, st.pendingSupR)
+					if sc > bestScore {
+						bestScore = sc
+						bestFound = true
+						bestPt = pt
+						bestCand = cand
+						bestLinks = st.pendingLinks
+						bestLoad = st.pendingLoad
 					}
 				}
 			}
-		}
-		if !moved {
-			keptLast = append(keptLast, p)
-		}
-	}
-
-	if len(keptLast) != len(plans[lastIdx].Placements) {
-		// 重排末箱 seq 和 step
-		boxes := make([]placedBox, len(keptLast))
-		for i, p := range keptLast {
-			boxes[i] = placedBox{
-				item: expandedItem{
-					Code: p.ItemCode, ItemNo: p.ItemNo,
-					WeightG: p.WeightG, MaxLoadG: p.MaxLoadG, ValueMinor: p.ValueMinor,
-					LevelTag: p.LevelTag, Priority: p.Priority, GroupCode: p.GroupCode, UnloadSeq: p.UnloadSeq,
-				},
-				x: p.X, y: p.Y, z: p.Z, l: p.L, w: p.W, h: p.H, orient: p.Orient,
+			if bestFound {
+				st.pendingLinks = bestLinks
+				st.pendingLoad = bestLoad
+				st.commitPlace(it, bestCand, bestPt.X, bestPt.Y, bestPt.Z)
+				modified[ti] = true
+				placed = true
 			}
 		}
-		rebuilt, _ := assignSeqAndSteps(boxes, maxItemsPerStep)
-		if len(rebuilt) == 0 || validator.ValidatePlan(c, r, rebuilt, nil).Valid {
-			plans[lastIdx].Placements = rebuilt
+
+		if !placed {
+			// 任一件无法装入前序箱 => 完整回滚（§29.6）
+			return base, false
 		}
 	}
+
+	// 验证所有被修改的前序箱
+	for ti := 0; ti < lastIdx; ti++ {
+		if !modified[ti] {
+			continue
+		}
+		newPl, _, err := assignSeqAndSteps(states[ti].idx.boxes, maxItemsPerStep, c.LengthMm, r.ToleranceMm)
+		if err != nil || !validator.ValidatePlan(c, r, newPl, nil).Valid {
+			return base, false
+		}
+		trial.plans[ti].Placements = newPl
+	}
+
+	// 全部成功，消除末箱
+	trial.plans = trial.plans[:lastIdx]
+	return recomputeMultiBoxCandidate(c, r, trial.plans, trial.unplaced, trial.rejections), true
 }
 
-// buildUnplacedSummary 汇总必然不可装件与求解剩余未装件，标注 8 种标准原因码（§9.5）。
+// tryRebalanceLastTwoContainers 实现 §29.5 多箱重平衡：
+// 将倒数第二箱与末箱的货物联合重新单箱求解，若能合并为 1 箱并通过校验，则减少 1 箱（ALG-T048）。
+func tryRebalanceLastTwoContainers(
+	ctx context.Context,
+	c model.ContainerType,
+	r model.RuleConfig,
+	base multiBoxCandidate,
+	origByCode map[string]expandedItem,
+	blockBuild bool,
+	maxItemsPerStep int,
+) (multiBoxCandidate, bool) {
+	if len(base.plans) < 2 {
+		return base, false
+	}
+	n := len(base.plans)
+	combined := make([]expandedItem, 0, len(base.plans[n-2].Placements)+len(base.plans[n-1].Placements))
+	for _, p := range base.plans[n-2].Placements {
+		combined = append(combined, placementToExpanded(p, origByCode))
+	}
+	for _, p := range base.plans[n-1].Placements {
+		combined = append(combined, placementToExpanded(p, origByCode))
+	}
+
+	// 快速体积/重量可行性预判
+	var sumVol, sumWt int64
+	for _, it := range combined {
+		sumVol += int64(it.OrigL) * int64(it.OrigW) * int64(it.OrigH)
+		if it.WeightG != nil {
+			sumWt += *it.WeightG
+		}
+	}
+	if sumVol > c.VolumeMm3() || (c.EffectiveMaxWeightG() > 0 && sumWt > c.EffectiveMaxWeightG()) {
+		return base, false
+	}
+
+	// 按体积降序尝试装入单个箱子
+	sort.SliceStable(combined, func(i, j int) bool {
+		vi := int64(combined[i].OrigL) * int64(combined[i].OrigW) * int64(combined[i].OrigH)
+		vj := int64(combined[j].OrigL) * int64(combined[j].OrigW) * int64(combined[j].OrigH)
+		if vi != vj {
+			return vi > vj
+		}
+		return combined[i].ItemNo < combined[j].ItemNo
+	})
+
+	out, ok := decodeSingleContainer(ctx, c, r, combined, nil, blockBuild, maxItemsPerStep)
+	if !ok || len(out.unplaced) > 0 {
+		return base, false
+	}
+	if !validator.ValidatePlan(c, r, out.placements, nil).Valid {
+		return base, false
+	}
+
+	trial := cloneMultiBoxCandidate(base)
+	trial.plans[n-2].Placements = out.placements
+	trial.plans = trial.plans[:n-1]
+	return recomputeMultiBoxCandidate(c, r, trial.plans, trial.unplaced, trial.rejections), true
+}
+
+// buildUnplacedSummary 汇总必然不可装件与求解剩余未装件，结合拒绝统计标注 8 种标准原因码（§36）。
 func buildUnplacedSummary(
 	impossible []model.UnplacedItem,
 	rem []expandedItem,
+	rejections map[string]*rejectStats,
 	maxContainers int,
 	usedContainers int,
 	stopReason string,
@@ -213,18 +297,35 @@ func buildUnplacedSummary(
 	}
 	sort.Strings(codes)
 
-	reason := model.ReasonNoSpace
-	msg := "箱内剩余空间或约束条件不足以容纳更多该货物"
-	if stopReason == "CANCELED" {
-		reason = model.ReasonCanceled
-		msg = "求解任务被用户取消"
-	} else if maxContainers > 1 && usedContainers >= maxContainers {
-		reason = model.ReasonMaxContainers
-		msg = fmt.Sprintf("已达到最大允许集装箱数量上限（%d 箱）", maxContainers)
-	}
-
 	for _, code := range codes {
 		a := byCode[code]
+		reason := model.ReasonNoSpace
+		msg := "本次计算在限定预算内未找到合法放置位置"
+
+		switch {
+		case stopReason == "CANCELED":
+			reason = model.ReasonCanceled
+			msg = "求解任务被用户取消"
+		case stopReason == "TIME_LIMIT" && usedContainers == 0:
+			reason = model.ReasonTimeLimit
+			msg = "计算时间预算耗尽，未能完成放置"
+		case maxContainers > 1 && usedContainers >= maxContainers:
+			reason = model.ReasonMaxContainers
+			msg = fmt.Sprintf("已达到最大允许集装箱数量上限（%d 箱）", maxContainers)
+		case rejections != nil && rejections[code] != nil:
+			rs := rejections[code]
+			if rs.overweight > 0 && rs.overweight >= rs.ruleConflict && rs.overweight >= rs.noSpace {
+				reason = model.ReasonOverweight
+				msg = "剩余集装箱可用载重不足以继续装入该货物"
+			} else if rs.unreachable > 0 && rs.unreachable > rs.ruleConflict && rs.unreachable > rs.noSpace {
+				reason = model.ReasonUnreachable
+				msg = "候选位置均被已装货物阻挡箱门推入路径"
+			} else if rs.ruleConflict > 0 && rs.ruleConflict >= rs.noSpace {
+				reason = model.ReasonRuleConflict
+				msg = "受限于层级（TOP/BOTTOM）、支撑率或承压上限约束，未找到合法位置"
+			}
+		}
+
 		out = append(out, model.UnplacedItem{
 			ItemCode:         code,
 			ItemName:         a.name,
