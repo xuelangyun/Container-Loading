@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"runtime"
 	"sort"
-	"syscall"
 	"time"
 
 	"container-packing/internal/api"
@@ -22,13 +21,12 @@ import (
 	"container-packing/web"
 )
 
-// Run 启动 HTTP 服务；收到 Ctrl+C 或控制台关闭信号时执行优雅退出。
+// Run 启动 HTTP 服务；收到 Ctrl+C 或终端关闭信号时执行优雅退出。
 func Run() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
 	cfg := config.Load()
-
 	store, err := repository.Open(cfg)
 	if err != nil {
 		slog.Error("数据库初始化失败", "err", err)
@@ -46,12 +44,7 @@ func Run() {
 	defer taskMgr.Shutdown()
 
 	svc := service.NewPackingService(store)
-	srv := &api.Server{
-		Store:   store,
-		Service: svc,
-		Tasks:   taskMgr,
-		Cfg:     cfg,
-	}
+	srv := &api.Server{Store: store, Service: svc, Tasks: taskMgr, Cfg: cfg}
 
 	distFS, err := web.StaticFS()
 	if err != nil {
@@ -59,7 +52,7 @@ func Run() {
 		return
 	}
 
-	// 监听所有 IPv4 网卡，由操作系统分配空闲端口；不做客户端 IP 白名单过滤。
+	// 所有 IPv4 网卡监听，端口由系统分配；不做客户端 IP 白名单过滤。
 	listener, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
 		slog.Error("HTTP 监听启动失败", "err", err)
@@ -70,21 +63,15 @@ func Run() {
 	port := listener.Addr().(*net.TCPAddr).Port
 	urls := serverURLs(port)
 	httpSrv := &http.Server{
-		Addr:              listener.Addr().String(),
-		Handler:           api.NewRouter(srv, distFS),
+		Addr: listener.Addr().String(),
+		Handler: api.NewRouter(srv, distFS),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	serveErr := make(chan error, 1)
-	go func() {
-		serveErr <- httpSrv.Serve(listener)
-	}()
+	go func() { serveErr <- httpSrv.Serve(listener) }()
 
-	slog.Info("集装箱智能装箱系统已启动",
-		"listen", listener.Addr().String(),
-		"urls", urls,
-		"db", cfg.Database.Path,
-	)
+	slog.Info("集装箱智能装箱系统已启动", "listen", listener.Addr().String(), "urls", urls, "db", cfg.Database.Path)
 	fmt.Println()
 	fmt.Println("浏览器正在打开本机页面；也可以复制上方地址访问。")
 	fmt.Println("关闭此命令行窗口或按 Ctrl+C，程序将保存状态并正常退出。")
@@ -97,7 +84,7 @@ func Run() {
 	}
 
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, terminationSignals()...)
 	defer signal.Stop(sigCh)
 
 	select {
@@ -118,12 +105,10 @@ func Run() {
 	slog.Info("HTTP 服务已关闭")
 }
 
-// serverURLs 返回本机回环地址和可用的局域网 IPv4 地址。
 func serverURLs(port int) []string {
 	portText := fmt.Sprint(port)
 	urls := []string{"http://127.0.0.1:" + portText}
 	seen := map[string]struct{}{urls[0]: {}}
-
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return urls
@@ -155,7 +140,6 @@ func serverURLs(port int) []string {
 	return append(urls, lanURLs...)
 }
 
-// openBrowser 使用系统默认浏览器打开本机页面。
 func openBrowser(url string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
