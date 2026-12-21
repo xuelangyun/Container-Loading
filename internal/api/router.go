@@ -18,10 +18,11 @@ import (
 )
 
 type Server struct {
-	Store   *repository.Store
-	Service *service.PackingService
-	Tasks   *task.Manager
-	Cfg     config.Config
+	Store      *repository.Store
+	Service    *service.PackingService
+	Tasks      *task.Manager
+	Cfg        config.Config
+	OnShutdown func()
 }
 
 // NewRouter 基于 chi 构建 v2.0 REST API 路由，挂载请求 ID、CORS、体积限制、Gzip（跳过 SSE）及嵌入式 SPA 回退。
@@ -106,10 +107,11 @@ func NewRouter(srv *Server, webFS fs.FS) http.Handler {
 			r.Get("/{id}/export", srv.handleExportPlan)
 		})
 
-		// 审计日志与热备份
+		// 审计日志、热备份与安全退出
 		r.Get("/audit-logs", srv.handleListAuditLogs)
 		r.Post("/admin/backup", srv.handleCreateBackup)
 		r.Get("/admin/backups", srv.handleListBackups)
+		r.Post("/admin/shutdown", srv.handleShutdown)
 	})
 
 	// 禁止不存在的 API 路由回退到 index.html（§21.5）

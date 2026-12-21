@@ -119,8 +119,9 @@ export const api = {
   exportPlanUrl: (planId: number, format: 'json' | 'csv' = 'json') => `${BASE}/plans/${planId}/export?format=${format}`,
   exportSolutionUrl: (setId: number) => `${BASE}/solutions/${setId}/export`,
 
-  // 审计与热备份
+  // 审计、热备份与安全退出
   listAuditLogs: () => req<AuditLog[]>('/audit-logs'),
   createBackup: () => req<BackupRecord>('/admin/backup', { method: 'POST' }),
   listBackups: () => req<BackupRecord[]>('/admin/backups'),
+  shutdown: () => req<{ status: string; message: string }>('/admin/shutdown', { method: 'POST' }),
 };

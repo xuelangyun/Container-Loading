@@ -1023,3 +1023,25 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, list)
 }
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if s.OnShutdown == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "SHUTDOWN_UNAVAILABLE", "当前运行模式不支持页面远程关闭服务", nil)
+		return
+	}
+	s.Store.AddAuditLog("SYSTEM_SHUTDOWN", "system", "server", map[string]any{
+		"remoteAddr": r.RemoteAddr,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "shutting_down",
+		"message": "服务正在安全关闭",
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	cb := s.OnShutdown
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		cb()
+	}()
+}

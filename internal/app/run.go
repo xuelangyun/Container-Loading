@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sort"
+	"sync"
 	"time"
 
 	"container-packing/internal/api"
@@ -43,8 +44,21 @@ func Run() {
 	taskMgr := task.NewManager(store, cfg.Solver)
 	defer taskMgr.Shutdown()
 
+	shutdownCh := make(chan struct{})
+	var shutdownOnce sync.Once
+
 	svc := service.NewPackingService(store)
-	srv := &api.Server{Store: store, Service: svc, Tasks: taskMgr, Cfg: cfg}
+	srv := &api.Server{
+		Store:   store,
+		Service: svc,
+		Tasks:   taskMgr,
+		Cfg:     cfg,
+		OnShutdown: func() {
+			shutdownOnce.Do(func() {
+				close(shutdownCh)
+			})
+		},
+	}
 
 	distFS, err := web.StaticFS()
 	if err != nil {
@@ -74,7 +88,7 @@ func Run() {
 	slog.Info("集装箱智能装箱系统已启动", "listen", listener.Addr().String(), "urls", urls, "db", cfg.Database.Path)
 	fmt.Println()
 	fmt.Println("浏览器正在打开本机页面；也可以复制上方地址访问。")
-	fmt.Println("关闭此命令行窗口或按 Ctrl+C，程序将保存状态并正常退出。")
+	fmt.Println("点击页面右上角「安全退出」，或关闭此命令行窗口 / 按 Ctrl+C，程序将保存状态并正常退出。")
 	fmt.Println()
 
 	if cfg.OpenUI {
@@ -90,19 +104,24 @@ func Run() {
 	select {
 	case sig := <-sigCh:
 		slog.Info("收到退出信号，正在优雅关闭...", "signal", sig.String())
+	case <-shutdownCh:
+		slog.Info("收到页面安全退出指令，正在优雅关闭服务...")
 	case err := <-serveErr:
 		if err != nil && err != http.ErrServerClosed {
 			slog.Error("HTTP 服务异常退出", "err", err)
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// 先终止进行中的求解任务并关闭 SSE 订阅流，防止 HTTP Shutdown 等待长连接超时
+	taskMgr.Shutdown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(ctx); err != nil {
 		slog.Warn("HTTP 服务优雅关闭超时，强制关闭连接", "err", err)
 		_ = httpSrv.Close()
 	}
-	slog.Info("HTTP 服务已关闭")
+	slog.Info("HTTP 服务与数据库已安全关闭")
 }
 
 func serverURLs(port int) []string {

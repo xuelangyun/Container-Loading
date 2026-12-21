@@ -74,10 +74,11 @@ type Manager struct {
 	queue     chan *taskRuntime
 	workerSem chan struct{}
 
-	mu      sync.RWMutex
-	active  map[int64]*taskRuntime
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	mu           sync.RWMutex
+	active       map[int64]*taskRuntime
+	stopCh       chan struct{}
+	shutdownOnce sync.Once
+	wg           sync.WaitGroup
 }
 
 func NewManager(store *repository.Store, cfg config.SolverConfig) *Manager {
@@ -106,17 +107,19 @@ func NewManager(store *repository.Store, cfg config.SolverConfig) *Manager {
 }
 
 func (m *Manager) Shutdown() {
-	close(m.stopCh)
-	m.mu.RLock()
-	for _, tr := range m.active {
-		tr.mu.Lock()
-		if tr.cancel != nil {
-			tr.cancel()
+	m.shutdownOnce.Do(func() {
+		close(m.stopCh)
+		m.mu.RLock()
+		for _, tr := range m.active {
+			tr.mu.Lock()
+			if tr.cancel != nil {
+				tr.cancel()
+			}
+			tr.mu.Unlock()
 		}
-		tr.mu.Unlock()
-	}
-	m.mu.RUnlock()
-	m.wg.Wait()
+		m.mu.RUnlock()
+		m.wg.Wait()
+	})
 }
 
 // Submit 提交异步求解任务，持久化输入快照后立即返回任务记录（202 Accepted）。

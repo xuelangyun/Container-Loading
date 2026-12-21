@@ -260,4 +260,29 @@ func TestAPIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("expected 404 for unknown API, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
+
+	// 10. Safe shutdown endpoint: returns 503 when callback absent, 200 and invokes callback when wired
+	resp, err = http.Post(ts.URL+"/api/v1/admin/shutdown", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when OnShutdown is nil, got status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	shutdownCalled := make(chan struct{}, 1)
+	srv.OnShutdown = func() {
+		select {
+		case shutdownCalled <- struct{}{}:
+		default:
+		}
+	}
+	resp, err = http.Post(ts.URL+"/api/v1/admin/shutdown", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on shutdown, got status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+	select {
+	case <-shutdownCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected OnShutdown callback to be invoked")
+	}
 }

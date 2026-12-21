@@ -126,6 +126,10 @@ func (s *Store) Close() error {
 		err1 = s.Reader.Close()
 	}
 	if s.Writer != nil {
+		if s.DBPath != ":memory:" && !strings.HasPrefix(s.DBPath, "file::memory:") {
+			// 安全退出前将 WAL 日志完整落盘并截断，避免残留未合并事务
+			_, _ = s.Writer.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		}
 		err2 = s.Writer.Close()
 	}
 	if err2 != nil {
