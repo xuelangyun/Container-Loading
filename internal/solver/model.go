@@ -31,11 +31,29 @@ type SolveRequest struct {
 	OnProgress      ProgressCallback
 }
 
+// AlternativeSolution 表示一次求解产出的备选合法方案（不同堆叠策略权衡）。
+type AlternativeSolution struct {
+	StrategyCode       string // MAX_UTIL | BALANCED | SAME_MODEL
+	StrategyLabel      string
+	SameModelStackRate float64
+	HasVerticalStack   bool
+	Plans              []model.Plan
+	Unplaced           []model.UnplacedItem
+	Report             model.ValidationReport
+	TotalPlaced        int
+	TotalUnplaced      int
+	MustUnplaced       int
+	TotalUtil          float64
+	TotalWeightG       int64
+	TotalValueMinor    int64
+}
+
 // SolveResult 求解器最终输出（已通过独立 Validator 门禁校验）。
 type SolveResult struct {
 	Plans           []model.Plan
 	Unplaced        []model.UnplacedItem
 	Report          model.ValidationReport
+	Alternatives    []AlternativeSolution
 	StopReason      string // COMPLETED | TIME_LIMIT | EVALUATION_LIMIT | STAGNATION | CANCELED
 	PartialResult   bool
 	Generations     int

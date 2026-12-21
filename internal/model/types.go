@@ -511,6 +511,7 @@ type TaskProgress struct {
 	PlacedCount     int     `json:"placedCount"`
 	Containers      int     `json:"containers"`
 	SetID           *int64  `json:"setId,omitempty"`
+	SetIDs          []int64 `json:"setIds,omitempty"`
 	StopReason      string  `json:"stopReason,omitempty"`
 	ErrorMessage    string  `json:"errorMessage,omitempty"`
 }

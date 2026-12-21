@@ -32,6 +32,20 @@ func decodeMultiBox(
 	blockBuild bool,
 	maxItemsPerStep int,
 ) (multiBoxCandidate, bool) {
+	return decodeMultiBoxWithOpts(ctx, c, r, ordered, orientPref, maxContainers, blockBuild, maxItemsPerStep, decodeOptions{})
+}
+
+func decodeMultiBoxWithOpts(
+	ctx context.Context,
+	c model.ContainerType,
+	r model.RuleConfig,
+	ordered []expandedItem,
+	orientPref []float64,
+	maxContainers int,
+	blockBuild bool,
+	maxItemsPerStep int,
+	opts decodeOptions,
+) (multiBoxCandidate, bool) {
 	if maxContainers < 1 {
 		maxContainers = 1
 	}
@@ -45,7 +59,7 @@ func decodeMultiBox(
 		if ctx.Err() != nil {
 			return multiBoxCandidate{}, false
 		}
-		out, ok := decodeSingleContainer(ctx, c, r, remaining, remPref, blockBuild, maxItemsPerStep)
+		out, ok := decodeSingleContainerWithOpts(ctx, c, r, remaining, remPref, blockBuild, maxItemsPerStep, opts)
 		if !ok {
 			return multiBoxCandidate{}, false
 		}

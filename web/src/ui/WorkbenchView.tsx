@@ -779,11 +779,15 @@ export function WorkbenchView() {
             if (full.plans && full.plans.length > 0) {
               await selectPlanById(full.plans[0].planId);
             }
+            const siblingCount = full.taskId
+              ? sols.filter((s) => s.taskId === full.taskId).length
+              : 1;
+            const multiTip = siblingCount > 1 ? `（已生成 ${siblingCount} 套堆叠策略对比方案，可在下方一键切换）` : '';
             setBanner({
               type: status === 'SUCCEEDED' ? 'ok' : 'info',
               text:
                 status === 'SUCCEEDED'
-                  ? `求解完成：利用率 ${(full.totalUtilization * 100).toFixed(2)}%，装入 ${full.totalPlaced} 件，未装 ${full.totalUnplaced} 件`
+                  ? `求解完成${multiTip}：当前主方案利用率 ${(full.totalUtilization * 100).toFixed(2)}%，装入 ${full.totalPlaced} 件，未装 ${full.totalUnplaced} 件`
                   : `求解已取消（已保存部分结果）：利用率 ${(full.totalUtilization * 100).toFixed(2)}%，装入 ${full.totalPlaced} 件`,
             });
           })();
@@ -1272,7 +1276,7 @@ export function WorkbenchView() {
             >
               {solutions.map((s) => (
                 <option key={s.id} value={s.id}>
-                  方案 #{s.id} ({s.source}) · {(s.totalUtilization * 100).toFixed(1)}% {s.adopted ? '★' : ''}
+                  #{s.id} {s.name} · {(s.totalUtilization * 100).toFixed(1)}% / {s.totalPlaced}件 {s.adopted ? '★' : ''}
                 </option>
               ))}
             </select>
@@ -1503,6 +1507,50 @@ export function WorkbenchView() {
           </button>
         </div>
       )}
+
+      {/* 同批次多策略对比快捷切换条（极限利用率 / 平衡推荐 / 同型号堆叠优先） */}
+      {(() => {
+        if (!currentSolution) return null;
+        const batchSols = currentSolution.taskId
+          ? solutions.filter((s) => s.taskId === currentSolution.taskId)
+          : solutions.filter((s) => currentOrder && s.orderRevision === currentOrder.revision).slice(0, 4);
+        if (batchSols.length < 2) return null;
+        return (
+          <div className="px-3 py-1.5 ind-subtle border-b ind-border flex items-center gap-2 text-xs shrink-0 overflow-x-auto">
+            <span className="ind-text-secondary font-medium shrink-0">对比方案：</span>
+            {batchSols.map((s) => {
+              const active = s.id === currentSolution.id;
+              const shortLabel = s.name.replace(/^方案\s*#\d+\s*·\s*/, '');
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    if (active) return;
+                    void (async () => {
+                      const full = await api.getSolution(s.id);
+                      setCurrentSolution(full);
+                      if (full.plans?.[0]) await selectPlanById(full.plans[0].planId);
+                    })();
+                  }}
+                  className={`h-7 px-2.5 rounded border flex items-center gap-1.5 shrink-0 cursor-pointer tabular-nums transition ${
+                    active
+                      ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff] font-semibold'
+                      : 'ind-border ind-panel hover:border-[#1677ff]'
+                  }`}
+                  title={`切换到方案 #${s.id}：${s.name}`}
+                >
+                  <span>{shortLabel}</span>
+                  <span className="opacity-80">
+                    {(s.totalUtilization * 100).toFixed(1)}% · {s.totalPlaced}件
+                  </span>
+                  {s.adopted && <Star className="w-3 h-3 fill-amber-400 text-amber-400" />}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {/* §4.3 中间三栏主区域：左侧面板 + 3D 视口 + 右侧面板 */}
       <div className="flex-1 min-h-0 flex overflow-hidden">

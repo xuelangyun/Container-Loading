@@ -278,6 +278,7 @@ export interface TaskProgress {
   placedCount: number;
   containers: number;
   setId?: number | null;
+  setIds?: number[];
   stopReason?: string;
   errorMessage?: string;
 }

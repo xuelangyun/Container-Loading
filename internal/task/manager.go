@@ -361,30 +361,75 @@ func (m *Manager) executeTask(tr *taskRuntime, slotIdx int) {
 		return
 	}
 
-	// 保存方案组（使用独立数据库操作，不受求解 ctx 取消影响）
+	// 保存方案组（支持一次求解保存多套不同堆叠策略的合法对比方案；主方案仍为第一套最高利用率方案）
 	taskIDCopy := tr.id
-	solName := fmt.Sprintf("求解方案 #%d (%s)", tr.id, tr.params.Objective)
-	saved, saveErr := m.store.SaveSolutionSet(
-		tr.orderID,
-		tr.orderRev,
-		&taskIDCopy,
-		solName,
-		"SOLVER",
-		nil,
-		tr.snapshot,
-		&tr.params,
-		res.Plans,
-		res.Unplaced,
-		res.Report,
-		res.PartialResult,
-	)
-	if saveErr != nil {
-		prog := latestProg
-		prog.Status = "FAILED"
-		prog.ErrorMessage = saveErr.Error()
-		_ = m.store.FinishTask(tr.id, "FAILED", "", "DB_SAVE_ERROR", saveErr.Error(), nil, prog)
-		tr.broadcast("failed", prog)
-		return
+	alts := res.Alternatives
+	if len(alts) == 0 {
+		alts = []solver.AlternativeSolution{
+			{
+				StrategyCode:  "MAX_UTIL",
+				StrategyLabel: tr.params.Objective,
+				Plans:         res.Plans,
+				Unplaced:      res.Unplaced,
+				Report:        res.Report,
+				TotalPlaced:   res.TotalPlaced,
+				TotalUnplaced: res.TotalUnplaced,
+				MustUnplaced:  res.MustUnplaced,
+				TotalUtil:     res.TotalUtil,
+			},
+		}
+	}
+
+	savedIDs := make([]int64, 0, len(alts))
+	var primarySetID int64
+	// 倒序保存以便主方案 (idx=0) 拥有最大 ID，在按 id DESC 排序的列表中最先展示
+	for idx := len(alts) - 1; idx >= 0; idx-- {
+		alt := alts[idx]
+		solName := fmt.Sprintf("求解方案 #%d (%s)", tr.id, tr.params.Objective)
+		if alt.StrategyLabel != "" && alt.StrategyLabel != tr.params.Objective {
+			if alt.HasVerticalStack {
+				solName = fmt.Sprintf("方案 #%d · %s · 同型号%.0f%%", tr.id, alt.StrategyLabel, alt.SameModelStackRate*100)
+			} else {
+				solName = fmt.Sprintf("方案 #%d · %s", tr.id, alt.StrategyLabel)
+			}
+		}
+		saved, saveErr := m.store.SaveSolutionSet(
+			tr.orderID,
+			tr.orderRev,
+			&taskIDCopy,
+			solName,
+			"SOLVER",
+			nil,
+			tr.snapshot,
+			&tr.params,
+			alt.Plans,
+			alt.Unplaced,
+			alt.Report,
+			res.PartialResult,
+		)
+		if saveErr != nil {
+			if idx == 0 && primarySetID == 0 {
+				prog := latestProg
+				prog.Status = "FAILED"
+				prog.ErrorMessage = saveErr.Error()
+				_ = m.store.FinishTask(tr.id, "FAILED", "", "DB_SAVE_ERROR", saveErr.Error(), nil, prog)
+				tr.broadcast("failed", prog)
+				return
+			}
+			slog.Warn("save_alternative_solution_failed", "taskId", tr.id, "strategy", alt.StrategyCode, "err", saveErr)
+			continue
+		}
+		savedIDs = append(savedIDs, saved.ID)
+		if idx == 0 {
+			primarySetID = saved.ID
+		}
+	}
+	if primarySetID == 0 && len(savedIDs) > 0 {
+		primarySetID = savedIDs[len(savedIDs)-1]
+	}
+	// 将 savedIDs 反转为主方案在前的顺序
+	for i, j := 0, len(savedIDs)-1; i < j; i, j = i+1, j-1 {
+		savedIDs[i], savedIDs[j] = savedIDs[j], savedIDs[i]
 	}
 
 	finalStatus := "SUCCEEDED"
@@ -394,7 +439,7 @@ func (m *Manager) executeTask(tr *taskRuntime, slotIdx int) {
 		eventName = "canceled"
 	}
 
-	setID := saved.ID
+	setID := primarySetID
 	finalProg := model.TaskProgress{
 		TaskID:          tr.id,
 		Status:          finalStatus,
@@ -405,6 +450,7 @@ func (m *Manager) executeTask(tr *taskRuntime, slotIdx int) {
 		PlacedCount:     res.TotalPlaced,
 		Containers:      len(res.Plans),
 		SetID:           &setID,
+		SetIDs:          savedIDs,
 		StopReason:      res.StopReason,
 	}
 	_ = m.store.FinishTask(tr.id, finalStatus, res.StopReason, "", "", &setID, finalProg)

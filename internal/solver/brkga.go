@@ -183,8 +183,39 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		})
 	}
 
+	var bestBalanced *multiBoxCandidate
+	var bestSameModel *multiBoxCandidate
+
+	// 追踪三类备选方案桶：
+	// - bestCand (MAX_UTIL)：允许混摞，追求单箱/整单最高利用率
+	// - bestBalanced (BALANCED)：同型号垂直堆叠为主（>=80% 同型号接触率）+ 局部顶面混填
+	// - bestSameModel (SAME_MODEL)：严格同型号垂直堆叠（100% 同型号接触率）
+	recordCandidate := func(cand multiBoxCandidate, gen int, allowBalanced, allowSameModel bool) {
+		if !cand.metrics.valid {
+			return
+		}
+		if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
+			cCopy := cand
+			bestCand = &cCopy
+			emitProgress(gen, true)
+		}
+		if allowBalanced && (cand.metrics.sameModelStackRate >= 0.80 || !hasVerticalStackContact(cand.plans, req.Rules.ToleranceMm)) {
+			if bestBalanced == nil || isBetterSolution(cand.metrics, bestBalanced.metrics, params.Objective, multiBox) {
+				cCopy := cand
+				bestBalanced = &cCopy
+			}
+		}
+		if allowSameModel && (cand.metrics.sameModelStackRate >= 0.999 || !hasVerticalStackContact(cand.plans, req.Rules.ToleranceMm)) {
+			if bestSameModel == nil || isBetterSolution(cand.metrics, bestSameModel.metrics, params.Objective, multiBox) {
+				cCopy := cand
+				bestSameModel = &cCopy
+			}
+		}
+	}
+
 	// 2A. 2D 天际线多车道垂直货柱 + 整宽组合 + 平整顶面封顶（docs/08 §6.6–6.10 HYBRID 策略，与 S01-S08 并列择优）
 	heuristicRank := make([]individual, 0, len(strategies)+16)
+	multiSKU := len(origByCode) >= 2
 	if params.BlockBuild {
 		bounds := computeEffectiveBounds(req.Container, req.Rules)
 		refGroups, _ := buildGeometryGroups(strategies[0], bounds, params.Objective)
@@ -204,14 +235,35 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 				break
 			}
 			evalCount++
-			if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
-				cCopy := cand
-				bestCand = &cCopy
-				emitProgress(0, true)
-			}
-			if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
+			recordCandidate(cand, 0, true, false)
+			if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 && !multiSKU {
 				stopReason = "COMPLETED"
 				break
+			}
+		}
+
+		// 2A-2. 多 SKU 订单同时生成「同型号堆叠优先（SAME_MODEL）」候选方案（严禁跨型号垂直混摞）
+		if multiSKU && ctx.Err() == nil {
+			sameBudget := 8
+			if params.BudgetMode == "EVALUATIONS" {
+				sameBudget = minInt(4, maxInt(2, maxEvals/4))
+			}
+			samePolicies := buildSameModelSkylinePolicies(refGroups, bounds, params.Objective, baseSeed, sameBudget)
+			for _, pol := range samePolicies {
+				if ctx.Err() != nil {
+					stopReason = "CANCELED"
+					break
+				}
+				if params.BudgetMode == "TIME" && time.Now().After(deadline) {
+					break
+				}
+				cand, ok := decodeSkylineColumnMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, pol, params.MaxContainers, params.MaxItemsPerStep)
+				if !ok {
+					stopReason = "CANCELED"
+					break
+				}
+				evalCount++
+				recordCandidate(cand, 0, true, true)
 			}
 		}
 
@@ -229,11 +281,7 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 					break
 				}
 				evalCount++
-				if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
-					cCopy := cand
-					bestCand = &cCopy
-					emitProgress(0, true)
-				}
+				recordCandidate(cand, 0, true, false)
 				if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
 					stopReason = "COMPLETED"
 					break
@@ -244,12 +292,17 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 
 	// 2B. 评估 S01-S08 启发式策略（若 2A 尚未单箱全部装完，继续探索）
 	if bestCand == nil || !(len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1) {
-		for _, ord := range strategies {
+		for idx, ord := range strategies {
 			if exceeded, reason := budgetExceeded(); exceeded {
 				stopReason = reason
 				break
 			}
-			cand, ok := decodeMultiBox(ctx, req.Container, req.Rules, ord, nil, params.MaxContainers, params.BlockBuild, params.MaxItemsPerStep)
+			// 对 S01/S02 同时允许低经验权重自由混摞，帮助单箱极限利用率探索
+			opts := decodeOptions{}
+			if multiSKU && idx == 0 {
+				opts.expScoreWeight = 0.04
+			}
+			cand, ok := decodeMultiBoxWithOpts(ctx, req.Container, req.Rules, ord, nil, params.MaxContainers, params.BlockBuild, params.MaxItemsPerStep, opts)
 			if !ok {
 				stopReason = "CANCELED"
 				break
@@ -260,15 +313,28 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 				cand:      cand,
 				evaluated: true,
 			})
-			if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
-				cCopy := cand
-				bestCand = &cCopy
-				emitProgress(0, true)
-			}
+			recordCandidate(cand, 0, true, false)
 			if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
 				stopReason = "COMPLETED"
 				break
 			}
+		}
+	}
+
+	// 2C. 若为多 SKU 且尚未找到 SAME_MODEL 候选（例如关闭了 BlockBuild），补跑一次同型号单件/同类解码
+	if multiSKU && bestSameModel == nil && ctx.Err() == nil && len(strategies) > 0 {
+		sameIdx := 0
+		if len(strategies) > 3 {
+			sameIdx = 3 // S04 同类优先
+		}
+		cand, ok := decodeMultiBoxWithOpts(
+			ctx, req.Container, req.Rules, strategies[sameIdx], nil,
+			params.MaxContainers, params.BlockBuild, params.MaxItemsPerStep,
+			decodeOptions{sameModelVerticalOnly: true, expScoreWeight: 0.55},
+		)
+		if ok {
+			evalCount++
+			recordCandidate(cand, 0, true, true)
 		}
 	}
 
@@ -436,25 +502,129 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		}
 	}
 
-	// 5. 独立 Validator 最终门禁校验（§35 / D23：非法候选不得输出）
-	unplacedList := buildUnplacedSummary(impossible, bestCand.unplaced, bestCand.rejections, params.MaxContainers, len(bestCand.plans), stopReason)
+	// 5. 独立 Validator 最终门禁校验（§35 / D23：主方案及所有备选方案均须独立通过校验，非法候选不得输出）
 	partial := stopReason == "CANCELED" || (stopReason == "TIME_LIMIT" && len(bestCand.unplaced) > 0)
 
-	setReport, planReports := validator.ValidateSolutionSet(
-		req.Container, req.Rules, req.Items, bestCand.plans, unplacedList, partial, false,
-	)
-	if !setReport.Valid {
-		return nil, fmt.Errorf("求解结果未通过独立校验门禁（%d 个错误）", setReport.ErrorCount)
-	}
-
-	for i := range bestCand.plans {
-		if planReports[i].Summary != nil {
-			bestCand.plans[i].Summary = *planReports[i].Summary
+	validateAndBuildAlt := func(code, label string, cand *multiBoxCandidate) (*AlternativeSolution, error) {
+		if cand == nil {
+			return nil, nil
 		}
-		bestCand.plans[i].Issues = planReports[i].Issues
+		cloned := cloneMultiBoxCandidate(*cand)
+		unplacedList := buildUnplacedSummary(impossible, cloned.unplaced, cloned.rejections, params.MaxContainers, len(cloned.plans), stopReason)
+		setReport, planReports := validator.ValidateSolutionSet(
+			req.Container, req.Rules, req.Items, cloned.plans, unplacedList, partial, false,
+		)
+		if !setReport.Valid {
+			return nil, fmt.Errorf("求解结果未通过独立校验门禁（%d 个错误）", setReport.ErrorCount)
+		}
+		for i := range cloned.plans {
+			if planReports[i].Summary != nil {
+				cloned.plans[i].Summary = *planReports[i].Summary
+			}
+			cloned.plans[i].Issues = planReports[i].Issues
+		}
+		var totalPlaced, totalUnplaced, mustUnplaced int
+		var totalVol, totalWtG, totalValM int64
+		for _, pl := range cloned.plans {
+			totalPlaced += len(pl.Placements)
+			for _, p := range pl.Placements {
+				totalVol += int64(p.L) * int64(p.W) * int64(p.H)
+				if p.WeightG != nil {
+					totalWtG += *p.WeightG
+				}
+				if p.ValueMinor != nil {
+					totalValM += *p.ValueMinor
+				}
+			}
+		}
+		for _, u := range unplacedList {
+			totalUnplaced += u.Quantity
+			if u.Priority == model.PriorityMust {
+				mustUnplaced += u.Quantity
+			}
+		}
+		totalUtil := 0.0
+		if len(cloned.plans) > 0 && req.Container.VolumeMm3() > 0 {
+			totalUtil = float64(totalVol) / float64(int64(len(cloned.plans))*req.Container.VolumeMm3())
+		}
+		return &AlternativeSolution{
+			StrategyCode:       code,
+			StrategyLabel:      label,
+			SameModelStackRate: cloned.metrics.sameModelStackRate,
+			HasVerticalStack:   hasVerticalStackContact(cloned.plans, req.Rules.ToleranceMm),
+			Plans:              cloned.plans,
+			Unplaced:           unplacedList,
+			Report:             setReport,
+			TotalPlaced:        totalPlaced,
+			TotalUnplaced:      totalUnplaced,
+			MustUnplaced:       mustUnplaced,
+			TotalUtil:          totalUtil,
+			TotalWeightG:       totalWtG,
+			TotalValueMinor:    totalValM,
+		}, nil
 	}
 
-	return buildFinalResult(req, bestCand.plans, unplacedList, setReport, stopReason, partial, genDone, evalCount, time.Since(startTime).Milliseconds()), nil
+	primaryAlt, err := validateAndBuildAlt("MAX_UTIL", "极限利用率（允许混摞）", bestCand)
+	if err != nil {
+		return nil, err
+	}
+	if primaryAlt.HasVerticalStack && primaryAlt.SameModelStackRate >= 0.995 {
+		primaryAlt.StrategyLabel = "最高利用率（全同型号堆叠）"
+	} else if !primaryAlt.HasVerticalStack {
+		primaryAlt.StrategyLabel = "最高利用率"
+	}
+
+	alternatives := []AlternativeSolution{*primaryAlt}
+	isEquivalentAlt := func(a, b AlternativeSolution) bool {
+		if len(a.Plans) != len(b.Plans) || a.TotalPlaced != b.TotalPlaced {
+			return false
+		}
+		if absFloat(a.TotalUtil-b.TotalUtil) > 1e-4 {
+			return false
+		}
+		if a.HasVerticalStack != b.HasVerticalStack {
+			return false
+		}
+		return absFloat(a.SameModelStackRate-b.SameModelStackRate) < 0.02
+	}
+	tryAppendAlt := func(code, label string, cand *multiBoxCandidate) {
+		if cand == nil {
+			return
+		}
+		alt, altErr := validateAndBuildAlt(code, label, cand)
+		if altErr != nil || alt == nil {
+			return
+		}
+		for _, exist := range alternatives {
+			if isEquivalentAlt(exist, *alt) {
+				return
+			}
+		}
+		alternatives = append(alternatives, *alt)
+	}
+
+	if multiSKU {
+		tryAppendAlt("BALANCED", "平衡推荐（同型号为主）", bestBalanced)
+		tryAppendAlt("SAME_MODEL", "同型号堆叠优先（规整好装）", bestSameModel)
+	}
+
+	finalRes := buildFinalResult(req, primaryAlt.Plans, primaryAlt.Unplaced, primaryAlt.Report, stopReason, partial, genDone, evalCount, time.Since(startTime).Milliseconds())
+	finalRes.Alternatives = alternatives
+	return finalRes, nil
+}
+
+func hasVerticalStackContact(plans []model.Plan, tol int) bool {
+	if tol < 0 {
+		tol = 0
+	}
+	for _, pl := range plans {
+		for _, p := range pl.Placements {
+			if p.Z > tol {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func buildFinalResult(

@@ -122,6 +122,69 @@ func (g *geometryGroup) takeColumn(layers int) []expandedItem {
 	return out
 }
 
+// peekColumnSameCode 严格从单一 ItemCode 队列预取垂直货柱（绝不跨编码拼接）。
+func (g *geometryGroup) peekColumnSameCode(layers int) []expandedItem {
+	if layers <= 0 || g.totalRem <= 0 {
+		return nil
+	}
+	bestIdx := -1
+	bestRem := 0
+	for i := range g.queues {
+		r := g.queues[i].rem()
+		if r >= layers {
+			start := g.queues[i].head
+			out := make([]expandedItem, layers)
+			copy(out, g.queues[i].items[start:start+layers])
+			return out
+		}
+		if r > bestRem {
+			bestRem = r
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 || bestRem <= 0 {
+		return nil
+	}
+	start := g.queues[bestIdx].head
+	out := make([]expandedItem, bestRem)
+	copy(out, g.queues[bestIdx].items[start:start+bestRem])
+	return out
+}
+
+// takeColumnSameCode 严格从单一 ItemCode 队列扣减垂直货柱（与 peekColumnSameCode 一致）。
+func (g *geometryGroup) takeColumnSameCode(layers int) []expandedItem {
+	if layers <= 0 || g.totalRem <= 0 {
+		return nil
+	}
+	bestIdx := -1
+	bestRem := 0
+	for i := range g.queues {
+		r := g.queues[i].rem()
+		if r >= layers {
+			start := g.queues[i].head
+			g.queues[i].head += layers
+			g.totalRem -= layers
+			out := make([]expandedItem, layers)
+			copy(out, g.queues[i].items[start:start+layers])
+			return out
+		}
+		if r > bestRem {
+			bestRem = r
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 || bestRem <= 0 {
+		return nil
+	}
+	take := minInt(bestRem, layers)
+	start := g.queues[bestIdx].head
+	g.queues[bestIdx].head += take
+	g.totalRem -= take
+	out := make([]expandedItem, take)
+	copy(out, g.queues[bestIdx].items[start:start+take])
+	return out
+}
+
 func (g *geometryGroup) remainingItems() []expandedItem {
 	if g.totalRem <= 0 {
 		return nil
@@ -329,6 +392,8 @@ type skylinePolicy struct {
 	allowLaneSplit  bool      // 是否允许非断头台多车道交错推进
 	topCapPreferVol bool      // 顶面封顶优先体积还是优先件数
 	maxBlockRows    int       // 单型号满宽块单次最大连续排数（0=不限）
+	sameModelOnly   bool      // 严格同型号垂直堆叠：杜绝跨型号上下混摞
+	freeMix         bool      // 极限利用率混摞模式：弱化同型号惩罚并允许多轮顶面封顶
 }
 
 // buildSkylinePolicies 为任意订单构造一组多样化、确定性的几何组级天际线策略。
@@ -431,17 +496,17 @@ func buildSkylinePolicies(
 	}
 
 	policies := []skylinePolicy{
-		{name: "short_imm_vol", groupWeight: wShortFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "short_imm_cnt", groupWeight: wShortFirst, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false},
-		{name: "height_imm", groupWeight: wHeightEff, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "height_def", groupWeight: wHeightEff, immediateTopCap: false, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "count_imm", groupWeight: wCountDensity, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false},
-		{name: "bulk_imm", groupWeight: wBulkFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "vol_imm", groupWeight: wVolOrVal, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "short_imm_vol_mix", groupWeight: wShortFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true, freeMix: true},
+		{name: "height_imm_bal", groupWeight: wHeightEff, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "height_def_bal", groupWeight: wHeightEff, immediateTopCap: false, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "short_imm_cnt_mix", groupWeight: wShortFirst, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false, freeMix: true},
+		{name: "count_imm_mix", groupWeight: wCountDensity, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false, freeMix: true},
+		{name: "bulk_imm_bal", groupWeight: wBulkFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "vol_imm_mix", groupWeight: wVolOrVal, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true, freeMix: true},
 		{name: "height_fullwidth", groupWeight: wHeightEff, immediateTopCap: true, allowLaneSplit: false, topCapPreferVol: true},
 	}
 
-	// 若存在短柱组，自动增加几个通用比例配额档位（30%/50%/70% 柱数上限 + 立即封顶），寻找最佳 2层/3层 平衡点
+	// 若存在短柱组，自动增加几个通用比例配额档位（35%/50%/65%/80% 柱数上限 + 立即封顶），寻找最佳 2层/3层 平衡点
 	if hasShort && maxShortCols >= 3 {
 		for _, ratio := range []float64{0.35, 0.50, 0.65, 0.80} {
 			capCols := int(math.Round(float64(maxShortCols) * ratio))
@@ -450,15 +515,16 @@ func buildSkylinePolicies(
 			}
 			policies = append(policies,
 				skylinePolicy{
-					name:            fmt.Sprintf("shortcap_%d_imm", capCols),
+					name:            fmt.Sprintf("shortcap_%d_imm_mix", capCols),
 					groupWeight:     wShortFirst,
 					shortFloorCap:   capCols,
 					immediateTopCap: true,
 					allowLaneSplit:  true,
 					topCapPreferVol: true,
+					freeMix:         true,
 				},
 				skylinePolicy{
-					name:            fmt.Sprintf("height_shortcap_%d_cnt", capCols),
+					name:            fmt.Sprintf("height_shortcap_%d_bal", capCols),
 					groupWeight:     wHeightEff,
 					shortFloorCap:   capCols,
 					immediateTopCap: true,
@@ -493,12 +559,36 @@ func buildSkylinePolicies(
 			preferMaxCount:  rng.Intn(2) == 0,
 			allowLaneSplit:  rng.Intn(5) != 0,
 			topCapPreferVol: rng.Intn(2) == 0,
+			freeMix:         rng.Intn(2) == 0,
 		})
 	}
 	if len(policies) > budget {
 		policies = policies[:budget]
 	}
 	return policies
+}
+
+// buildSameModelSkylinePolicies 构造严格同型号垂直堆叠策略集合（SAME_MODEL 备选方案专用）。
+func buildSameModelSkylinePolicies(
+	groups []*geometryGroup,
+	bounds effectiveBounds,
+	objective string,
+	baseSeed int64,
+	budget int,
+) []skylinePolicy {
+	if len(groups) == 0 || budget <= 0 {
+		return nil
+	}
+	base := buildSkylinePolicies(groups, bounds, objective, deriveSeed(baseSeed, 7701, len(groups)), budget)
+	out := make([]skylinePolicy, 0, len(base))
+	for _, p := range base {
+		p.name = "same_" + p.name
+		p.sameModelOnly = true
+		p.freeMix = false
+		p.immediateTopCap = false
+		out = append(out, p)
+	}
+	return out
 }
 
 // groupSlot 表示天际线动作中某几何组沿 Y 的一段通道配置。
@@ -1200,6 +1290,12 @@ func decodeSkylineColumnSingleContainer(
 ) (singleBoxDecodeOutput, bool) {
 	minDim := computeMinItemDim(ordered)
 	st := newDecodeState(c, r, len(ordered), minDim)
+	if pol.sameModelOnly {
+		st.sameModelVerticalOnly = true
+		st.expScoreWeight = 0.55
+	} else if pol.freeMix {
+		st.expScoreWeight = 0.04
+	}
 	rejects := make(map[string]*rejectStats)
 	b := st.bounds
 
@@ -1269,7 +1365,12 @@ func decodeSkylineColumnSingleContainer(
 						break
 					}
 					needLayers := minInt(sl.layers, g.totalRem)
-					colItems := g.peekColumn(needLayers)
+					var colItems []expandedItem
+					if pol.sameModelOnly {
+						colItems = g.peekColumnSameCode(needLayers)
+					} else {
+						colItems = g.peekColumn(needLayers)
+					}
 					if len(colItems) == 0 {
 						break
 					}
@@ -1285,7 +1386,11 @@ func decodeSkylineColumnSingleContainer(
 						placedInCol++
 					}
 					if placedInCol > 0 {
-						_ = g.takeColumn(placedInCol)
+						if pol.sameModelOnly {
+							_ = g.takeColumnSameCode(placedInCol)
+						} else {
+							_ = g.takeColumn(placedInCol)
+						}
 						placedAny = true
 						if g.isShort {
 							shortUsedCols[g.id]++
@@ -1310,14 +1415,24 @@ func decodeSkylineColumnSingleContainer(
 			continue
 		}
 
-		// 若本步落位生成了可封顶的短柱平面且启用立即封顶，立刻用兼容中小件填满第 3 层
-		if pol.immediateTopCap && act.createdShortZ > 0 {
+		// 若本步落位生成了可封顶的短柱平面且启用立即封顶（非严格同型号模式），立刻用兼容中小件填满第 3 层
+		if !pol.sameModelOnly && pol.immediateTopCap && act.createdShortZ > 0 {
 			fillFlatTopDecks(st, groups, minItemH, act.createdShortZ, pol.topCapPreferVol)
 		}
 	}
 
-	// 阶段 2：统一扫描并铺满所有剩余平整顶面（Layer-3 局部替换与封顶）
-	fillFlatTopDecks(st, groups, minItemH, 0, pol.topCapPreferVol)
+	// 阶段 2：统一扫描并铺满所有剩余平整顶面（Layer-3 局部替换与封顶；严格同型号模式不跨型号封顶）
+	if !pol.sameModelOnly {
+		rounds := 1
+		if pol.freeMix {
+			rounds = 3
+		}
+		for round := 0; round < rounds; round++ {
+			if fillFlatTopDecks(st, groups, minItemH, 0, pol.topCapPreferVol) == 0 {
+				break
+			}
+		}
+	}
 
 	// 阶段 3：剩余空间 3D EP/EMS + 实际装箱经验评分自由回填
 	remItems := make([]expandedItem, 0)

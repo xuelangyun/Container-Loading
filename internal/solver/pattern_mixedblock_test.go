@@ -282,6 +282,39 @@ func TestReal001HybridWidthPatternSolveQuality(t *testing.T) {
 	if res.TotalUtil < 0.72 {
 		t.Fatalf("expected REAL-001 utilization >= 72%%, got %.2f%% (placed=%d)", res.TotalUtil*100, res.TotalPlaced)
 	}
-	t.Logf("REAL-001 hybrid result: placed=%d/182, util=%.2f%%, steps=%d, stop=%s",
-		res.TotalPlaced, res.TotalUtil*100, res.Plans[0].Summary.StepCount, res.StopReason)
+	t.Logf("REAL-001 hybrid result: placed=%d/182, util=%.2f%%, steps=%d, stop=%s, alts=%d",
+		res.TotalPlaced, res.TotalUtil*100, res.Plans[0].Summary.StepCount, res.StopReason, len(res.Alternatives))
+
+	if len(res.Alternatives) < 2 {
+		t.Fatalf("expected at least 2 distinct strategy alternatives for multi-SKU REAL-001, got %d", len(res.Alternatives))
+	}
+	foundSameModel := false
+	var maxUtilRate float64
+	var sameModelUtil float64
+	for _, alt := range res.Alternatives {
+		if !alt.Report.Valid {
+			t.Fatalf("alternative %s invalid: %+v", alt.StrategyCode, alt.Report.Issues)
+		}
+		if alt.TotalPlaced+alt.TotalUnplaced != 182 {
+			t.Fatalf("alternative %s quantity conservation violated: placed=%d unplaced=%d", alt.StrategyCode, alt.TotalPlaced, alt.TotalUnplaced)
+		}
+		t.Logf("  ALT [%s] %s: util=%.2f%%, placed=%d/182, sameModelStack=%.1f%%, steps=%d",
+			alt.StrategyCode, alt.StrategyLabel, alt.TotalUtil*100, alt.TotalPlaced, alt.SameModelStackRate*100, alt.Plans[0].Summary.StepCount)
+		if alt.StrategyCode == "MAX_UTIL" {
+			maxUtilRate = alt.TotalUtil
+		}
+		if alt.StrategyCode == "SAME_MODEL" {
+			foundSameModel = true
+			sameModelUtil = alt.TotalUtil
+			if alt.HasVerticalStack && alt.SameModelStackRate < 0.999 {
+				t.Fatalf("SAME_MODEL alternative must enforce 100%% same-model vertical stacking, got %.2f%%", alt.SameModelStackRate*100)
+			}
+		}
+	}
+	if !foundSameModel {
+		t.Fatalf("expected SAME_MODEL alternative in REAL-001 solve result")
+	}
+	if maxUtilRate+1e-6 < sameModelUtil {
+		t.Fatalf("expected MAX_UTIL (%.2f%%) >= SAME_MODEL (%.2f%%)", maxUtilRate*100, sameModelUtil*100)
+	}
 }

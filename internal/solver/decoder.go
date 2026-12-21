@@ -16,27 +16,35 @@ type rejectStats struct {
 	noSpace      int
 }
 
+// decodeOptions 控制单箱解码的堆叠策略与经验权重。
+type decodeOptions struct {
+	sameModelVerticalOnly bool    // 严格同型号垂直堆叠：Z > 0 时仅允许下方全部支撑件 ItemCode 相同
+	expScoreWeight        float64 // 实际装箱经验评分权重（<=0 时使用默认 0.35）
+}
+
 type decodeState struct {
-	container    model.ContainerType
-	rules        model.RuleConfig
-	bounds       effectiveBounds
-	minItemDim   int
-	maxWeightG   int64
-	totalWeightG int64
-	knownWeightG int64
-	hasUnknownWt bool
-	sumWX        float64
-	sumWY        float64
-	sumWZ        float64
-	totalVolMm3  int64
-	totalValMin  int64
-	idx          *boxIndex
-	eps          *epSet
-	ems          *emsSet
-	pendingLinks []supLink
-	pendingLoad  map[int]float64
-	pendingSupR  float64
-	lastReject   model.UnplacedReason
+	container             model.ContainerType
+	rules                 model.RuleConfig
+	bounds                effectiveBounds
+	minItemDim            int
+	maxWeightG            int64
+	totalWeightG          int64
+	knownWeightG          int64
+	hasUnknownWt          bool
+	sumWX                 float64
+	sumWY                 float64
+	sumWZ                 float64
+	totalVolMm3           int64
+	totalValMin           int64
+	sameModelVerticalOnly bool
+	expScoreWeight        float64
+	idx                   *boxIndex
+	eps                   *epSet
+	ems                   *emsSet
+	pendingLinks          []supLink
+	pendingLoad           map[int]float64
+	pendingSupR           float64
+	lastReject            model.UnplacedReason
 }
 
 func newDecodeState(c model.ContainerType, r model.RuleConfig, capHint int, minItemDim int) *decodeState {
@@ -45,35 +53,38 @@ func newDecodeState(c model.ContainerType, r model.RuleConfig, capHint int, minI
 		minItemDim = 1
 	}
 	return &decodeState{
-		container:  c,
-		rules:      r,
-		bounds:     b,
-		minItemDim: minItemDim,
-		maxWeightG: c.EffectiveMaxWeightG(),
-		idx:        newBoxIndex(capHint),
-		eps:        newEPSet(b),
-		ems:        newEMSSet(b, minItemDim),
+		container:      c,
+		rules:          r,
+		bounds:         b,
+		minItemDim:     minItemDim,
+		maxWeightG:     c.EffectiveMaxWeightG(),
+		expScoreWeight: 0.35,
+		idx:            newBoxIndex(capHint),
+		eps:            newEPSet(b),
+		ems:            newEMSSet(b, minItemDim),
 	}
 }
 
 func (st *decodeState) Clone() *decodeState {
 	return &decodeState{
-		container:    st.container,
-		rules:        st.rules,
-		bounds:       st.bounds,
-		minItemDim:   st.minItemDim,
-		maxWeightG:   st.maxWeightG,
-		totalWeightG: st.totalWeightG,
-		knownWeightG: st.knownWeightG,
-		hasUnknownWt: st.hasUnknownWt,
-		sumWX:        st.sumWX,
-		sumWY:        st.sumWY,
-		sumWZ:        st.sumWZ,
-		totalVolMm3:  st.totalVolMm3,
-		totalValMin:  st.totalValMin,
-		idx:          st.idx.Clone(),
-		eps:          st.eps.Clone(),
-		ems:          st.ems.Clone(),
+		container:             st.container,
+		rules:                 st.rules,
+		bounds:                st.bounds,
+		minItemDim:            st.minItemDim,
+		maxWeightG:            st.maxWeightG,
+		totalWeightG:          st.totalWeightG,
+		knownWeightG:          st.knownWeightG,
+		hasUnknownWt:          st.hasUnknownWt,
+		sumWX:                 st.sumWX,
+		sumWY:                 st.sumWY,
+		sumWZ:                 st.sumWZ,
+		totalVolMm3:           st.totalVolMm3,
+		totalValMin:           st.totalValMin,
+		sameModelVerticalOnly: st.sameModelVerticalOnly,
+		expScoreWeight:        st.expScoreWeight,
+		idx:                   st.idx.Clone(),
+		eps:                   st.eps.Clone(),
+		ems:                   st.ems.Clone(),
 	}
 }
 
@@ -132,6 +143,15 @@ func (st *decodeState) canPlaceAt(it expandedItem, cand orientCandidate, x, y, z
 	if !ok {
 		st.lastReject = model.ReasonRuleConflict
 		return false
+	}
+	// 同型号垂直堆叠硬模式（用于 SAME_MODEL 备选方案）：Z > 0 时仅允许下方全部支撑件与当前型号一致
+	if st.sameModelVerticalOnly && z > st.bounds.minZ {
+		for _, lk := range links {
+			if st.idx.boxes[lk.idx].item.Code != it.Code {
+				st.lastReject = model.ReasonRuleConflict
+				return false
+			}
+		}
 	}
 	// E07: 多层累计承压
 	deltas, ok := st.idx.tryPropagateLoad(it.WeightG, links)
@@ -339,6 +359,10 @@ func (st *decodeState) scoreCandidate(it expandedItem, cand orientCandidate, p P
 
 	// 8. 实际装箱经验评分（§21A / v2.5：同型号垂直堆叠、下重上轻、下大上小、上下对齐、同型号水平相邻、规整度）
 	expScore := st.computeStackingExperienceScore(it, cand, p, cm, st.pendingLinks)
+	expW := st.expScoreWeight
+	if expW <= 0 {
+		expW = 0.35
+	}
 
 	// 综合评分（§21.2 权重 + §21A 实际装箱经验软约束引导 + 深处推进主权）
 	return depthScore*1.20 +
@@ -346,7 +370,7 @@ func (st *decodeState) scoreCandidate(it expandedItem, cand orientCandidate, p P
 		0.10*cm.wallScore +
 		0.10*cm.sameTypeScore +
 		0.15*cm.rowScore +
-		0.35*expScore -
+		expW*expScore -
 		0.12*heightPenalty -
 		0.15*deepGapPenalty -
 		0.18*topLossPenalty -
@@ -407,8 +431,25 @@ func decodeSingleContainer(
 	blockBuild bool,
 	maxItemsPerStep int,
 ) (singleBoxDecodeOutput, bool) {
+	return decodeSingleContainerWithOpts(ctx, c, r, ordered, orientPref, blockBuild, maxItemsPerStep, decodeOptions{})
+}
+
+func decodeSingleContainerWithOpts(
+	ctx context.Context,
+	c model.ContainerType,
+	r model.RuleConfig,
+	ordered []expandedItem,
+	orientPref []float64,
+	blockBuild bool,
+	maxItemsPerStep int,
+	opts decodeOptions,
+) (singleBoxDecodeOutput, bool) {
 	minDim := computeMinItemDim(ordered)
 	st := newDecodeState(c, r, len(ordered), minDim)
+	st.sameModelVerticalOnly = opts.sameModelVerticalOnly
+	if opts.expScoreWeight > 0 {
+		st.expScoreWeight = opts.expScoreWeight
+	}
 	unplaced := make([]expandedItem, 0)
 	rejects := make(map[string]*rejectStats)
 	candBudget := adaptiveCandidateBudget(len(ordered))
