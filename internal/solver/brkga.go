@@ -273,6 +273,27 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			}
 		}
 
+		// 2A-3. 双车道（左贴左壁 + 右贴右壁）+ 箱门端整宽规则大块 + 顶层以小换大候选（贴近工业现场规整高件数排布）
+		if multiSKU && ctx.Err() == nil {
+			dualPolicies := buildDualLanePolicies(refGroups, bounds)
+			for _, dpol := range dualPolicies {
+				if ctx.Err() != nil {
+					stopReason = "CANCELED"
+					break
+				}
+				if params.BudgetMode == "TIME" && time.Now().After(deadline) {
+					break
+				}
+				cand, ok := decodeDualLaneMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, dpol, params.MaxContainers, params.MaxItemsPerStep)
+				if !ok {
+					stopReason = "CANCELED"
+					break
+				}
+				evalCount++
+				recordCandidate(cand, 0, true, dpol.sameModelOnly)
+			}
+		}
+
 		// 补充整宽组合直推候选（作为对照策略）
 		if bestCand == nil || !(len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1) {
 			hybridProfiles := []PatternProfile{ProfileWidthBalanced, ProfileSingleModel, ProfileDepthFlush}
