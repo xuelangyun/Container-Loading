@@ -22,7 +22,6 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { OrderItem, Plan, Placement } from '../types';
-import { exportPlanarPdf } from '../utils/exportPdf';
 import {
   buildPlanarExportSvg,
   buildPlanarLegend,
@@ -229,6 +228,7 @@ export function PlanarDrawingView({
     setExportingPdf(true);
     try {
       const { svg, width, height } = createExportSvg(Math.max(220, baseWidthPx));
+      const { exportPlanarPdf } = await import('../utils/exportPdf');
       await exportPlanarPdf({
         svg,
         width,

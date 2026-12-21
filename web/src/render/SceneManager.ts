@@ -83,10 +83,14 @@ export class SceneManager {
   private pointer = new THREE.Vector2();
   private pointerDownPos = { x: 0, y: 0 };
   private lastHoverTs = 0;
+  private lastHoveredId: string | null = null;
 
   private cameraTween: CameraTween | null = null;
   private programmaticMove = false;
   private rafId: number | null = null;
+  private needsRender = true;
+  private paused = false;
+  private hidden = typeof document !== 'undefined' && document.hidden;
   private resizeObs: ResizeObserver;
   private callbacks: SceneCallbacks;
 
@@ -103,7 +107,7 @@ export class SceneManager {
     this.camera = new THREE.PerspectiveCamera(42, w / h, 0.05, 300);
     this.camera.position.set(12, 8, 8);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(w, h);
     this.renderer.localClippingEnabled = true;
@@ -132,7 +136,9 @@ export class SceneManager {
         this.cameraTween = null;
         this.callbacks.onUserOrbit?.();
       }
+      this.requestRender();
     });
+    this.controls.addEventListener('change', this.handleControlsChange);
 
     // 3D 单件拖拽控制器（Three.js r176）
     this.scene.add(this.dragAnchor);
@@ -144,6 +150,8 @@ export class SceneManager {
     const tcHelper = this.transformControls.getHelper();
     tcHelper.visible = false;
     this.scene.add(tcHelper);
+
+    this.transformControls.addEventListener('change', this.handleControlsChange);
 
     this.transformControls.addEventListener('dragging-changed', (ev) => {
       const dragging = Boolean((ev as { value?: boolean }).value);
@@ -160,6 +168,7 @@ export class SceneManager {
           this.callbacks.onDragEnd?.({ ...this.editingPlacement });
         }
       }
+      this.requestRender();
     });
 
     this.transformControls.addEventListener('objectChange', () => {
@@ -187,6 +196,7 @@ export class SceneManager {
       this.editingPlacement = { ...p, x: nx, y: ny, z: nz };
       this.cargoRenderer.updatePlacement(this.editingPlacement);
       this.callbacks.onDragChange?.({ ...this.editingPlacement });
+      this.requestRender();
     });
 
     this.scene.add(this.cargoRenderer.getGroup());
@@ -199,15 +209,45 @@ export class SceneManager {
     dom.addEventListener('pointermove', this.handlePointerMove);
     dom.addEventListener('pointerleave', this.handlePointerLeave);
     dom.addEventListener('dblclick', this.handleDoubleClick);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
 
     this.resizeObs = new ResizeObserver(() => this.handleResize());
     this.resizeObs.observe(containerEl);
 
-    this.animate();
+    this.requestRender();
+  }
+
+  public requestRender(): void {
+    this.needsRender = true;
+    if (!this.paused && !this.hidden && this.rafId === null) {
+      this.rafId = requestAnimationFrame(this.renderFrame);
+    }
+  }
+
+  public renderNow(): void {
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+    this.needsRender = false;
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (paused) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    } else {
+      this.requestRender();
+    }
   }
 
   public setTheme(theme: ThemeMode): void {
     this.scene.background = new THREE.Color(theme === 'dark' ? '#111827' : '#EEF2F6');
+    this.requestRender();
   }
 
   public loadPlan(plan: Plan, restoreCamera?: { position: [number, number, number]; target: [number, number, number] }): void {
@@ -245,6 +285,7 @@ export class SceneManager {
       this.camera.position.set(...restoreCamera.position);
       this.controls.target.set(...restoreCamera.target);
       this.controls.update();
+      this.requestRender();
     } else {
       this.setCameraPreset('ISO', false);
     }
@@ -268,24 +309,29 @@ export class SceneManager {
       showDimensions: this.showDimensions,
       dimArrow: opts.dimArrow,
     });
+    this.requestRender();
   }
 
   public setShowEdges(show: boolean): void {
     this.cargoRenderer.setShowEdges(show);
+    this.requestRender();
   }
 
   public setShowCog(show: boolean): void {
     this.cogRenderer.setVisible(show);
+    this.requestRender();
   }
 
   public updateCog(cog: { x: number; y: number; z: number } | null): void {
     if (this.currentContainer && this.currentRules) {
       this.cogRenderer.update(this.currentContainer, this.currentRules, cog);
+      this.requestRender();
     }
   }
 
   public setPathOptions(pathMode: PathDisplayMode, showTargetOutline: boolean): void {
     this.pathRenderer.setOptions(pathMode, showTargetOutline);
+    this.requestRender();
   }
 
   public updateActiveMotion(activeItems: ActiveMotionItem[]): void {
@@ -297,27 +343,34 @@ export class SceneManager {
       showDimensions: this.showDimensions,
       dimArrow: activeItems.length > 0,
     });
+    this.requestRender();
   }
 
   public previewPlacementPath(placement: Placement | null): void {
     if (!this.currentContainer) return;
     this.pathRenderer.previewSinglePlacement(this.currentContainer.lengthMm, placement);
+    this.requestRender();
   }
 
   public highlightSupportRelations(itemId: string | null): SupportAnalysis {
-    return this.cargoRenderer.highlightSupportRelations(itemId);
+    const res = this.cargoRenderer.highlightSupportRelations(itemId);
+    this.requestRender();
+    return res;
   }
 
   public setFilterState(highlightedItemCode: string | null, hiddenItemCodes: string[]): void {
     this.cargoRenderer.setFilterState(highlightedItemCode, hiddenItemCodes);
+    this.requestRender();
   }
 
   public setIsolatedIds(ids: string[] | null): void {
     this.cargoRenderer.setIsolatedIds(ids);
+    this.requestRender();
   }
 
   public setLayerFilter(z: number | null, mode: LayerFilterMode): void {
     this.cargoRenderer.setLayerFilter(z, mode);
+    this.requestRender();
   }
 
   public getCanvas(): HTMLCanvasElement {
@@ -332,6 +385,7 @@ export class SceneManager {
     } else if (this.editingPlacement) {
       this.attachGizmo(this.editingPlacement);
     }
+    this.requestRender();
   }
 
   public setSnapMm(snapMm: number): void {
@@ -340,14 +394,17 @@ export class SceneManager {
 
   public setCompletedStep(step: number, overrides?: Map<string, InstanceOverride> | null): void {
     this.cargoRenderer.setCompletedStep(step, overrides ?? null);
+    this.requestRender();
   }
 
   public setColorMode(mode: ColorMode): void {
     this.cargoRenderer.setColorMode(mode);
+    this.requestRender();
   }
 
   public setGhostMode(enabled: boolean): void {
     this.cargoRenderer.setGhostMode(enabled);
+    this.requestRender();
   }
 
   public setSelectedIds(ids: string[], highlightColor?: number): void {
@@ -356,6 +413,7 @@ export class SceneManager {
     if (!primaryId) {
       this.editingPlacement = null;
       this.detachGizmo();
+      this.requestRender();
       return;
     }
     const p = this.cargoRenderer.getPlacementById(primaryId);
@@ -365,6 +423,7 @@ export class SceneManager {
     } else {
       this.detachGizmo();
     }
+    this.requestRender();
   }
 
   public setSelected(itemId: string | null, highlightColor?: number): void {
@@ -382,6 +441,7 @@ export class SceneManager {
         this.syncingAnchor = false;
       }
     }
+    this.requestRender();
   }
 
   public syncAllPlacements(
@@ -396,10 +456,12 @@ export class SceneManager {
 
   public setIssues(issues: Issue[]): void {
     this.cargoRenderer.setIssues(issues);
+    this.requestRender();
   }
 
   public setHighlightColor(hex: number): void {
     this.cargoRenderer.setHighlightColor(hex);
+    this.requestRender();
   }
 
   public setClipping(rx: number, ry: number, rz: number): void {
@@ -423,6 +485,7 @@ export class SceneManager {
       activePlanes.push(this.clipPlaneZ);
     }
     this.cargoRenderer.setClippingPlanes(activePlanes);
+    this.requestRender();
   }
 
   /** §14.8 保守球体适配公式计算最佳观察距离 */
@@ -484,6 +547,7 @@ export class SceneManager {
       this.controls.target.copy(center);
       this.controls.update();
       this.programmaticMove = false;
+      this.requestRender();
       return;
     }
 
@@ -628,8 +692,16 @@ export class SceneManager {
   }
 
   public dispose(): void {
-    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     this.resizeObs.disconnect();
+    this.controls.removeEventListener('change', this.handleControlsChange);
+    this.transformControls.removeEventListener('change', this.handleControlsChange);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.handlePointerDown);
     dom.removeEventListener('pointerup', this.handlePointerUp);
@@ -660,6 +732,7 @@ export class SceneManager {
       startTime: performance.now(),
       durationMs,
     };
+    this.requestRender();
   }
 
   private attachGizmo(p: Placement): void {
@@ -706,16 +779,37 @@ export class SceneManager {
     this.callbacks.onPick?.(hit, additive);
   };
 
+  private handleControlsChange = (): void => {
+    this.requestRender();
+  };
+
+  private handleVisibilityChange = (): void => {
+    this.hidden = document.hidden;
+    if (this.hidden) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    } else if (!this.paused && (this.needsRender || this.cameraTween !== null)) {
+      this.requestRender();
+    }
+  };
+
   private handlePointerMove = (ev: PointerEvent): void => {
-    if (this.isDragging) return;
+    if (this.isDragging || this.paused) return;
     const now = performance.now();
     // §15.1 悬停节流拾取（约 30Hz）
     if (now - this.lastHoverTs < 32) return;
     this.lastHoverTs = now;
 
     const hit = this.pickAtEvent(ev);
-    this.cargoRenderer.setHovered(hit?.id ?? null);
-    this.renderer.domElement.style.cursor = hit ? 'pointer' : 'grab';
+    const nextHoverId = hit?.id ?? null;
+    if (nextHoverId !== this.lastHoveredId) {
+      this.lastHoveredId = nextHoverId;
+      this.cargoRenderer.setHovered(nextHoverId);
+      this.renderer.domElement.style.cursor = hit ? 'pointer' : 'grab';
+      this.requestRender();
+    }
     if (hit) {
       const rect = this.containerEl.getBoundingClientRect();
       this.callbacks.onHover?.({
@@ -729,7 +823,11 @@ export class SceneManager {
   };
 
   private handlePointerLeave = (): void => {
-    this.cargoRenderer.setHovered(null);
+    if (this.lastHoveredId !== null) {
+      this.lastHoveredId = null;
+      this.cargoRenderer.setHovered(null);
+      this.requestRender();
+    }
     this.callbacks.onHover?.(null);
   };
 
@@ -749,10 +847,15 @@ export class SceneManager {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.requestRender();
   }
 
-  private animate = (): void => {
-    this.rafId = requestAnimationFrame(this.animate);
+  /** 按需渲染循环：仅在相机阻尼/缓动、动画播放或场景脏标记变化时执行 WebGL 绘制，静止与 2D 模式下零空转 */
+  private renderFrame = (): void => {
+    this.rafId = null;
+    if (this.paused || this.hidden) return;
+
+    let keepRunning = false;
     if (this.cameraTween) {
       const t = Math.min(1, (performance.now() - this.cameraTween.startTime) / this.cameraTween.durationMs);
       const u = 1 - Math.pow(1 - t, 3);
@@ -762,13 +865,24 @@ export class SceneManager {
       this.camera.up.lerpVectors(this.cameraTween.startUp, this.cameraTween.endUp, u).normalize();
       if (t >= 1) {
         this.cameraTween = null;
+      } else {
+        keepRunning = true;
       }
       this.controls.update();
       this.programmaticMove = false;
     } else {
-      this.controls.update();
+      const dampingMoved = this.controls.update();
+      if (dampingMoved) {
+        keepRunning = true;
+      }
     }
+
+    this.needsRender = false;
     this.renderer.render(this.scene, this.camera);
+
+    if (keepRunning || this.needsRender) {
+      this.rafId = requestAnimationFrame(this.renderFrame);
+    }
   };
 
   private disposeGroup(g: THREE.Group): void {

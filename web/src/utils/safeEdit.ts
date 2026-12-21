@@ -676,22 +676,41 @@ export function trySafeAddUnplacedItem(
       if (px + nl > b.maxX || py + nw > b.maxY || pz + nh > b.maxZ) continue;
       if (nw > b.effDoorW || nh > b.effDoorH) continue;
 
-      // 快速碰撞剪枝，大幅提速
+      // 快速 O(N) 碰撞 + 支撑必要条件 + TOP 禁压剪枝，避免无效候选触发全量 O(N^2) 校验
+      const tol = rules.toleranceMm ?? 1;
+      const minSupArea = (rules.minSupportRatio > 0 ? rules.minSupportRatio : 0.75) * nl * nw;
       let hit = false;
+      let sumSupArea = 0;
       for (const o of placements) {
-        if (
-          px < o.x + o.l &&
-          px + nl > o.x &&
-          py < o.y + o.w &&
-          py + nw > o.y &&
-          pz < o.z + o.h &&
-          pz + nh > o.z
-        ) {
+        const ox = Math.min(px + nl, o.x + o.l) - Math.max(px, o.x);
+        const oy = Math.min(py + nw, o.y + o.w) - Math.max(py, o.y);
+        if (ox <= 0 || oy <= 0) continue;
+        // 3D 重叠碰撞
+        if (pz < o.z + o.h && pz + nh > o.z) {
           hit = true;
           break;
         }
+        // 严格 TOP 禁压：不能放到 TOP 货正上方，且 TOP 货不能放到其他货下方
+        if (o.levelTag === 'TOP' && pz >= o.z + o.h - tol) {
+          hit = true;
+          break;
+        }
+        if (ordItem.levelTag === 'TOP' && o.z >= pz + nh - tol) {
+          hit = true;
+          break;
+        }
+        // 累计下方接触面支撑面积（作为并集面积上界进行无损剪枝）
+        if (pz > 0 && Math.abs(o.z + o.h - pz) <= tol) {
+          if (ordItem.levelTag === 'BOTTOM' && o.levelTag !== 'BOTTOM') {
+            hit = true;
+            break;
+          }
+          sumSupArea += ox * oy;
+        }
       }
       if (hit) continue;
+      if (pz > 0 && sumSupArea + 1e-6 < minSupArea) continue;
+      if (ordItem.levelTag === 'TOP' && rules.topMustBeRaised && pz === 0) continue;
 
       tried++;
       const newPlacement: Placement = {

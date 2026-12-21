@@ -70,8 +70,6 @@ import {
   type UnplacedItem,
   type ValidationReport,
 } from '../types';
-import { exportPlanDxf } from '../utils/exportDxf';
-import { exportPlanPdf } from '../utils/exportPdf';
 import {
   detectSupportedVideoMime,
   startCanvasVideoRecording,
@@ -438,6 +436,10 @@ export function WorkbenchView() {
   }, []);
 
   // 同步主题与各项显示设置到 SceneManager
+  useEffect(() => {
+    sceneRef.current?.setPaused(viewportMode !== '3D');
+  }, [viewportMode]);
+
   useEffect(() => {
     sceneRef.current?.setTheme(theme);
   }, [theme]);
@@ -1146,6 +1148,7 @@ export function WorkbenchView() {
             summary: liveReport?.summary ?? currentPlan.summary,
           }
         : currentPlan;
+    const { exportPlanPdf } = await import('../utils/exportPdf');
     await exportPlanPdf({
       orderName: currentOrder?.name,
       solution: currentSolution,
@@ -1158,8 +1161,9 @@ export function WorkbenchView() {
     showToast('已导出中文 PDF 装箱指导书');
   };
 
-  const handleExportDxf = () => {
+  const handleExportDxf = async () => {
     if (!currentPlan) return;
+    const { exportPlanDxf } = await import('../utils/exportDxf');
     exportPlanDxf(currentPlan, activePlacements);
     showToast('已导出 AutoCAD DXF 图纸（含 3D 模型与 2D 三视图，单位 mm）');
   };
@@ -1176,6 +1180,7 @@ export function WorkbenchView() {
     if (!sceneRef.current || !currentPlan) return;
     const res = startCanvasVideoRecording({
       sourceCanvas: sceneRef.current.getCanvas(),
+      beforeFrame: () => sceneRef.current?.renderNow(),
       filename: `container-loading-${currentPlan.planId}-box${currentPlan.containerNo}.webm`,
       theme,
       getOverlayText: () => {

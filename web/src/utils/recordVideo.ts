@@ -33,6 +33,7 @@ export function detectSupportedVideoMime(): string | null {
 
 export function startCanvasVideoRecording(options: {
   sourceCanvas: HTMLCanvasElement;
+  beforeFrame?: () => void;
   getOverlayText: () => string;
   filename: string;
   theme?: ThemeMode;
@@ -91,6 +92,7 @@ export function startCanvasVideoRecording(options: {
 
   const drawFrame = () => {
     if (!running) return;
+    options.beforeFrame?.();
     ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, width, height);
 
