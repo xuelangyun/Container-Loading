@@ -5,6 +5,7 @@ import {
   buildPlanarLegend,
   computeLogicalLayers,
   projectPlacementToPlanarRect,
+  selectRepresentativePlacementIds,
 } from './layoutLayers';
 
 const container40HQ: ContainerType = {
@@ -204,14 +205,23 @@ describe('Logical Layers & 2D Planar Drawing Utilities (v2.5 §16A)', () => {
     expect(width).toBeGreaterThan(legendX + 400);
     expect(height).toBeGreaterThan(300);
 
-    // 验证型号、XML 转义、摆放长×宽×高、数量差异与红字高亮均包含在导出 SVG 中
+    // 验证同款同朝向仅选 1 个代表件进行贴边尺寸标注（445-ODG9Xi 3件同朝向只标第1层1件）
+    const repIds = selectRepresentativePlacementIds(layers);
+    expect(repIds.size).toBe(2);
+    expect(repIds.has('445-ODG9Xi-01')).toBe(true);
+    expect(repIds.has('445-ODG9Xi-02')).toBe(false);
+    expect(repIds.has('445-SDG15X-1-01')).toBe(true);
+
+    // 验证型号、XML 转义、代表件贴边标注(H:820/H:885各只出现1次)、图例摆法与数量差异红字高亮
     expect(svg).toContain('REAL-001 &lt;测试&gt; · 40HQ');
     expect(svg).toContain('KDE9800Enid &amp; Co');
     expect(svg).toContain('型号图例与数量核对（2 种）');
     expect(svg).toContain('445-ODG9Xi');
     expect(svg).toContain('445-SDG15X-1');
-    expect(svg).toContain('920×660×820');
-    expect(svg).toContain('1260×710×885');
+    expect(svg).toContain('横660×纵920×高820');
+    expect(svg).toContain('横710×纵1260×高885');
+    expect(svg.match(/>H:820</g)?.length).toBe(1);
+    expect(svg.match(/>H:885</g)?.length).toBe(1);
     expect(svg).toContain('fill="#cf1322">+1<');
     expect(svg).toContain('fill="#cf1322">-13<');
     expect(svg).toContain('合计（逻辑 3 层）');

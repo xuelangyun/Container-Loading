@@ -218,16 +218,119 @@ export function buildPlanarLegend(
   return { legend, displayNoByCode };
 }
 
-/** 格式化单型号实际摆放的长×宽×高说明（沿箱长L × 沿箱宽W × 竖高H，单位mm） */
+/** 格式化单型号实际摆放的横(箱宽)×纵(箱长)×高(竖高)说明，与平面图贴边标注一一对应 (mm) */
 export function formatLegendPlacedDims(item: PlanarLegendItem): string {
   if (item.placedDims.length === 0) {
-    return `${item.lengthMm}×${item.widthMm}×${item.heightMm}`;
+    return `横${item.widthMm}×纵${item.lengthMm}×高${item.heightMm}`;
   }
   if (item.placedDims.length === 1) {
     const d = item.placedDims[0];
-    return `${d.l}×${d.w}×${d.h}`;
+    return `横${d.w}×纵${d.l}×高${d.h}`;
   }
-  return item.placedDims.map((d) => `${d.l}×${d.w}×${d.h}(${d.count})`).join(' / ');
+  return item.placedDims.map((d) => `横${d.w}×纵${d.l}×高${d.h}(${d.count})`).join(' / ');
+}
+
+/**
+ * 为当前可见层中的每一种「型号 + 实际摆放尺寸(l×w×h)」仅挑选 1 个代表件 ID：
+ * - 优先取最早出现的层（通常第 1 层）且靠箱底/靠左的件，避免同款 50+ 件重复标注造成画面杂乱
+ * - 若同一型号存在横放与竖放两种朝向，会为每种朝向各标 1 个代表件
+ */
+export function selectRepresentativePlacementIds(layers: LogicalLayerGroup[]): Set<string> {
+  const repIds = new Set<string>();
+  const seenKey = new Set<string>();
+  const sortedLayers = layers.slice().sort((a, b) => a.layerNo - b.layerNo);
+
+  for (const ly of sortedLayers) {
+    const ordered = ly.placements.slice().sort((a, b) => {
+      if (a.x !== b.x) return a.x - b.x;
+      if (a.y !== b.y) return a.y - b.y;
+      return a.id.localeCompare(b.id);
+    });
+    for (const p of ordered) {
+      const key = `${p.itemCode}|${p.l}x${p.w}x${p.h}`;
+      if (!seenKey.has(key)) {
+        seenKey.add(key);
+        repIds.add(p.id);
+      }
+    }
+  }
+  return repIds;
+}
+
+export interface EdgeDimLayout {
+  showTopW: boolean;
+  showLeftL: boolean;
+  showHeightH: boolean;
+  edgeFontSize: number;
+  heightFontSize: number;
+  numFontSize: number;
+  topWX: number;
+  topWY: number;
+  leftLX: number;
+  leftLY: number;
+  numX: number;
+  numY: number;
+  heightX: number;
+  heightY: number;
+}
+
+/**
+ * 计算代表件在二维平面矩形内的贴边尺寸布局：
+ * - 上横边居中显示 p.w（沿箱宽方向尺寸）
+ * - 左竖边竖排居中显示 p.l（沿箱长方向尺寸）
+ * - 中心显示编号，其下方显示 H:{p.h}（竖高）
+ */
+export function computeEdgeDimLayout(rect: PlanarRect, isRepresentative: boolean, showDims: boolean): EdgeDimLayout {
+  const minSide = Math.min(rect.width, rect.height);
+  if (!isRepresentative || !showDims) {
+    return {
+      showTopW: false,
+      showLeftL: false,
+      showHeightH: false,
+      edgeFontSize: 0,
+      heightFontSize: 0,
+      numFontSize: Math.max(8, Math.min(13, minSide * 0.44)),
+      topWX: 0,
+      topWY: 0,
+      leftLX: 0,
+      leftLY: 0,
+      numX: rect.x + rect.width / 2,
+      numY: rect.y + rect.height / 2 + 3.5,
+      heightX: 0,
+      heightY: 0,
+    };
+  }
+
+  const showTopW = rect.width >= 24 && rect.height >= 22;
+  const showLeftL = rect.height >= 24 && rect.width >= 22;
+  const showHeightH = rect.width >= 28 && rect.height >= 32;
+
+  const edgeFontSize = Math.max(5.6, Math.min(8, minSide * 0.17));
+  const heightFontSize = Math.max(5.4, Math.min(7.2, rect.width * 0.15));
+  const numFontSize = Math.max(7.2, Math.min(11.5, minSide * 0.3));
+
+  const leftPad = showLeftL ? edgeFontSize + 2 : 0;
+  const topPad = showTopW ? edgeFontSize + 2 : 0;
+
+  const innerCenterX = rect.x + leftPad + (rect.width - leftPad) / 2;
+  const innerCenterY = rect.y + topPad + (rect.height - topPad) / 2;
+
+  return {
+    showTopW,
+    showLeftL,
+    showHeightH,
+    edgeFontSize,
+    heightFontSize,
+    numFontSize,
+    topWX: showLeftL ? rect.x + leftPad * 0.55 + (rect.width - leftPad * 0.55) / 2 : rect.x + rect.width / 2,
+    topWY: rect.y + edgeFontSize + 1.2,
+    leftLX: rect.x + edgeFontSize + 0.8,
+    leftLY: showTopW ? rect.y + topPad * 0.5 + (rect.height - topPad * 0.5) / 2 : rect.y + rect.height / 2,
+    numX: innerCenterX,
+    numY: innerCenterY + (showHeightH ? -1.2 : numFontSize * 0.34),
+    heightX: innerCenterX,
+    heightY: innerCenterY + heightFontSize + 1.4,
+  };
 }
 
 export interface PlanarExportSvgOptions {
@@ -321,6 +424,7 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
   const rectTopY = cardTopHeaderH + cardInnerPadTop;
 
   const legendByCode = new Map(legend.map((l) => [l.itemCode, l]));
+  const repIds = selectRepresentativePlacementIds(layers);
   const fontSans = 'Microsoft YaHei, PingFang SC, Inter, Segoe UI, sans-serif';
   const fontMono = 'Consolas, Menlo, Monaco, monospace';
 
@@ -391,40 +495,37 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
       for (const p of ly.placements) {
         const r = projectPlacementToPlanarRect(p, container, baseWidthPx, cardPadX, rectTopY);
         const itemColor = legendByCode.get(p.itemCode)?.color ?? '#3b82f6';
-        const fill = bwMode ? '#ffffff' : `${itemColor}22`;
+        const isRep = showDims && repIds.has(p.id);
+        const fill = bwMode ? '#ffffff' : isRep ? `${itemColor}34` : `${itemColor}1e`;
         const stroke = bwMode ? '#1e293b' : itemColor;
         const label = displayNoByCode.get(p.itemCode) ?? p.itemCode;
+        const dimLayout = computeEdgeDimLayout(r, isRep, showDims);
 
         parts.push(
-          `<rect x="${r.x.toFixed(1)}" y="${r.y.toFixed(1)}" width="${r.width.toFixed(1)}" height="${r.height.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="0.9"/>`,
+          `<rect x="${r.x.toFixed(1)}" y="${r.y.toFixed(1)}" width="${r.width.toFixed(1)}" height="${r.height.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${isRep ? '1.35' : '0.85'}"/>`,
         );
 
-        const canShowFull3D = showDims && r.width >= 54 && r.height >= 28;
-        const canShow2Line3D = showDims && !canShowFull3D && r.width >= 34 && r.height >= 34;
-        const canShow2D = showDims && !canShowFull3D && !canShow2Line3D && r.width >= 32 && r.height >= 24;
-        const hasDims = canShowFull3D || canShow2Line3D || canShow2D;
-
-        if (showNumbers && r.width >= 10 && r.height >= 10) {
-          const fs = Math.max(8, Math.min(12.5, Math.min(r.width, r.height) * 0.42));
-          const textY = r.y + r.height / 2 + (canShow2Line3D ? -7 : hasDims ? -2 : 3.5);
+        // 代表件：将沿箱宽(w)标在上横边、沿箱长(l)竖排标在左竖边、竖高(h)标在编号下方
+        if (dimLayout.showTopW) {
           parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${textY.toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="${fs.toFixed(0)}" font-weight="700" fill="#0f172a">${escapeXml(label)}</text>`,
+            `<text x="${dimLayout.topWX.toFixed(1)}" y="${dimLayout.topWY.toFixed(1)}" text-anchor="middle" font-family="${fontMono}" font-size="${dimLayout.edgeFontSize.toFixed(1)}" font-weight="600" fill="#1e293b">${p.w}</text>`,
           );
         }
-        if (canShowFull3D) {
+        if (dimLayout.showLeftL) {
+          const lx = dimLayout.leftLX.toFixed(1);
+          const lyPos = dimLayout.leftLY.toFixed(1);
           parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 9.5).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="7" fill="#334155">${p.l}×${p.w}×${p.h}</text>`,
+            `<text x="${lx}" y="${lyPos}" text-anchor="middle" transform="rotate(-90 ${lx} ${lyPos})" font-family="${fontMono}" font-size="${dimLayout.edgeFontSize.toFixed(1)}" font-weight="600" fill="#1e293b">${p.l}</text>`,
           );
-        } else if (canShow2Line3D) {
+        }
+        if (showNumbers && r.width >= 10 && r.height >= 10) {
           parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 4).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="6.8" fill="#334155">${p.l}×${p.w}</text>`,
+            `<text x="${dimLayout.numX.toFixed(1)}" y="${dimLayout.numY.toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="${dimLayout.numFontSize.toFixed(1)}" font-weight="700" fill="#0f172a">${escapeXml(label)}</text>`,
           );
+        }
+        if (dimLayout.showHeightH) {
           parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 12.5).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="6.5" fill="#64748b">高${p.h}</text>`,
-          );
-        } else if (canShow2D) {
-          parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 9.5).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="6.8" fill="#475569">${p.l}×${p.w}</text>`,
+            `<text x="${dimLayout.heightX.toFixed(1)}" y="${dimLayout.heightY.toFixed(1)}" text-anchor="middle" font-family="${fontMono}" font-size="${dimLayout.heightFontSize.toFixed(1)}" fill="#475569">H:${p.h}</text>`,
           );
         }
       }
@@ -467,7 +568,7 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
     `<text x="${colNoCenter}" y="${colHeaderTextY}" text-anchor="middle" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">号</text>`,
   );
   parts.push(
-    `<text x="${colModelX}" y="${colHeaderTextY}" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">型号 / 摆放长×宽×高 (mm)</text>`,
+    `<text x="${colModelX}" y="${colHeaderTextY}" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">型号 / 摆法（横×纵×高 mm）</text>`,
   );
   parts.push(
     `<text x="${colOrderRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">订单</text>`,
@@ -520,7 +621,7 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
           ? `${item.itemCode} · ${item.name}`
           : item.itemCode;
       const codeLabel = truncateLabel(titleName, 30);
-      const dimsLabel = truncateLabel(`摆 ${formatLegendPlacedDims(item)}`, 40);
+      const dimsLabel = truncateLabel(formatLegendPlacedDims(item), 42);
 
       parts.push(
         `<text x="${colModelX}" y="${ry + 18}" font-family="${fontMono}" font-size="10.8" font-weight="700" fill="#0f172a">${escapeXml(codeLabel)}</text>`,
@@ -590,7 +691,7 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
   // 底部极简图注
   const noteY = outerPad + headerH + contentH + 18;
   parts.push(
-    `<text x="${outerPad}" y="${noteY}" font-family="${fontSans}" font-size="9.5" fill="#94a3b8">注：单位 mm · 摆放尺寸为 沿箱长(L) × 沿箱宽(W) × 竖高(H) · 上方为箱底(X=0)，下方绿线为箱门</text>`,
+    `<text x="${outerPad}" y="${noteY}" font-family="${fontSans}" font-size="9.5" fill="#94a3b8">注：同款同朝向仅标1个代表件（上横边=沿箱宽，左竖边=沿箱长，H=竖高，单位mm）· 上为箱底，下绿线为箱门</text>`,
   );
 
   parts.push(`</svg>`);

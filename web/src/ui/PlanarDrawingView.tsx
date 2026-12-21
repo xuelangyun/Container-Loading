@@ -26,9 +26,11 @@ import { exportPlanarPdf } from '../utils/exportPdf';
 import {
   buildPlanarExportSvg,
   buildPlanarLegend,
+  computeEdgeDimLayout,
   computeLogicalLayers,
   formatLegendPlacedDims,
   projectPlacementToPlanarRect,
+  selectRepresentativePlacementIds,
 } from '../utils/layoutLayers';
 import type { SnapDirection } from '../utils/safeEdit';
 
@@ -136,6 +138,12 @@ export function PlanarDrawingView({
   const visibleLayers = useMemo(
     () => (activeLayerFilter === null ? layers : layers.filter((l) => l.layerNo === activeLayerFilter)),
     [layers, activeLayerFilter],
+  );
+
+  // 每种「型号 + 摆放朝向」在当前可见层中只选 1 个代表件贴边标注长宽高，其余同款只留编号保持极简
+  const repIds = useMemo(
+    () => selectRepresentativePlacementIds(visibleLayers),
+    [visibleLayers],
   );
 
   const container = plan.container;
@@ -404,10 +412,10 @@ export function PlanarDrawingView({
           </label>
           <label
             className="flex items-center gap-1 px-2 h-7 rounded border ind-border ind-subtle cursor-pointer"
-            title="在平面图货物块内显示实际摆放的长×宽×高 (mm)"
+            title="同款同朝向仅在1个代表件的对应边上标注宽/长/高 (mm)，画面更简洁"
           >
             <input type="checkbox" checked={showDims} onChange={(e) => setShowDims(e.target.checked)} />
-            长×宽×高
+            代表件边长
           </label>
 
           <div className="flex items-center border ind-border rounded overflow-hidden">
@@ -687,6 +695,8 @@ export function PlanarDrawingView({
                       const dimmed = highlightedItemCode !== null && !isHlCode;
                       const itemColor = legendColorByCode.get(p.itemCode) ?? '#3b82f6';
                       const dispNo = displayNoByCode.get(p.itemCode) ?? p.itemCode;
+                      const isRep = showDims && repIds.has(p.id);
+                      const dimLayout = computeEdgeDimLayout(r, isRep, showDims);
 
                       const fillColor = bwMode
                         ? isSelected || isHlCode || isSwapSrc
@@ -698,7 +708,9 @@ export function PlanarDrawingView({
                             ? `${itemColor}78`
                             : isHlCode
                               ? `${itemColor}55`
-                              : `${itemColor}28`;
+                              : isRep
+                                ? `${itemColor}38`
+                                : `${itemColor}22`;
 
                       const strokeColor = isSwapSrc
                         ? '#d97706'
@@ -707,12 +719,6 @@ export function PlanarDrawingView({
                           : bwMode
                             ? '#0f172a'
                             : itemColor;
-
-                      const canShowFull3D = showDims && r.width >= 54 && r.height >= 28;
-                      const canShow2Line3D = showDims && !canShowFull3D && r.width >= 34 && r.height >= 34;
-                      const canShow2D = showDims && !canShowFull3D && !canShow2Line3D && r.width >= 30 && r.height >= 24;
-                      const hasDims = canShowFull3D || canShow2Line3D || canShow2D;
-                      const fontSize = Math.max(8, Math.min(12.5, Math.min(r.width, r.height) * 0.42));
 
                       return (
                         <g
@@ -733,63 +739,62 @@ export function PlanarDrawingView({
                             height={r.height}
                             fill={fillColor}
                             stroke={strokeColor}
-                            strokeWidth={isSelected || isSwapSrc ? 2.2 : 1}
+                            strokeWidth={isSelected || isSwapSrc ? 2.2 : isRep ? 1.4 : 0.9}
                             strokeDasharray={isDraggingThis ? '4 2' : undefined}
                           />
+                          {/* 代表件贴边标注：上横边=沿箱宽(w)、左竖边竖排=沿箱长(l)、中心下方=竖高(H) */}
+                          {dimLayout.showTopW && (
+                            <text
+                              x={dimLayout.topWX}
+                              y={dimLayout.topWY}
+                              textAnchor="middle"
+                              fontSize={dimLayout.edgeFontSize}
+                              fontWeight={600}
+                              fontFamily="Consolas, Menlo, monospace"
+                              fill={bwMode ? '#1e293b' : 'currentColor'}
+                              opacity={bwMode ? 1 : 0.85}
+                            >
+                              {p.w}
+                            </text>
+                          )}
+                          {dimLayout.showLeftL && (
+                            <text
+                              x={dimLayout.leftLX}
+                              y={dimLayout.leftLY}
+                              textAnchor="middle"
+                              transform={`rotate(-90 ${dimLayout.leftLX} ${dimLayout.leftLY})`}
+                              fontSize={dimLayout.edgeFontSize}
+                              fontWeight={600}
+                              fontFamily="Consolas, Menlo, monospace"
+                              fill={bwMode ? '#1e293b' : 'currentColor'}
+                              opacity={bwMode ? 1 : 0.85}
+                            >
+                              {p.l}
+                            </text>
+                          )}
                           {showNumbers && r.width >= 10 && r.height >= 10 && (
                             <text
-                              x={r.x + r.width / 2}
-                              y={r.y + r.height / 2 + (canShow2Line3D ? -7 : hasDims ? -2 : 3.5)}
+                              x={dimLayout.numX}
+                              y={dimLayout.numY}
                               textAnchor="middle"
-                              fontSize={fontSize}
+                              fontSize={dimLayout.numFontSize}
                               fontWeight={isSelected ? 700 : 600}
                               fill={bwMode ? '#0f172a' : 'currentColor'}
                             >
                               {dispNo}
                             </text>
                           )}
-                          {canShowFull3D && (
+                          {dimLayout.showHeightH && (
                             <text
-                              x={r.x + r.width / 2}
-                              y={r.y + r.height / 2 + 9.5}
+                              x={dimLayout.heightX}
+                              y={dimLayout.heightY}
                               textAnchor="middle"
-                              fontSize={7}
-                              fill={bwMode ? '#334155' : '#475569'}
+                              fontSize={dimLayout.heightFontSize}
+                              fontFamily="Consolas, Menlo, monospace"
+                              fill={bwMode ? '#475569' : 'currentColor'}
+                              opacity={bwMode ? 1 : 0.72}
                             >
-                              {p.l}×{p.w}×{p.h}
-                            </text>
-                          )}
-                          {canShow2Line3D && (
-                            <>
-                              <text
-                                x={r.x + r.width / 2}
-                                y={r.y + r.height / 2 + 4}
-                                textAnchor="middle"
-                                fontSize={6.8}
-                                fill={bwMode ? '#334155' : '#475569'}
-                              >
-                                {p.l}×{p.w}
-                              </text>
-                              <text
-                                x={r.x + r.width / 2}
-                                y={r.y + r.height / 2 + 12.5}
-                                textAnchor="middle"
-                                fontSize={6.5}
-                                fill={bwMode ? '#64748b' : '#64748b'}
-                              >
-                                高{p.h}
-                              </text>
-                            </>
-                          )}
-                          {canShow2D && (
-                            <text
-                              x={r.x + r.width / 2}
-                              y={r.y + r.height / 2 + 9.5}
-                              textAnchor="middle"
-                              fontSize={6.8}
-                              fill={bwMode ? '#334155' : '#64748b'}
-                            >
-                              {p.l}×{p.w}
+                              H:{p.h}
                             </text>
                           )}
                         </g>
@@ -810,9 +815,9 @@ export function PlanarDrawingView({
                 </span>
                 <span>型号：{activeInfoItem.itemCode}</span>
                 <span className="font-medium">
-                  摆放长×宽×高：{activeInfoItem.l} × {activeInfoItem.w} × {activeInfoItem.h} mm
+                  摆法：横 {activeInfoItem.w} × 纵 {activeInfoItem.l} × 高 {activeInfoItem.h} mm
                   <span className="ind-text-secondary font-normal ml-1">
-                    (沿箱长{activeInfoItem.l} · 沿箱宽{activeInfoItem.w} · 竖高{activeInfoItem.h})
+                    (上横边=沿箱宽 · 左竖边=沿箱长 · H=竖高)
                   </span>
                 </span>
                 <span className="ind-text-secondary">
@@ -821,7 +826,7 @@ export function PlanarDrawingView({
               </div>
             ) : (
               <span className="ind-text-secondary">
-                鼠标悬停或点击任意货物可查看精确摆放长×宽×高（沿箱长 L × 沿箱宽 W × 竖高 H）；右上角点击「手动调整」可在不突破物理限制下微调。
+                同款同朝向仅在 1 个代表件的对应边上标注宽/长/高（上横边=沿箱宽，左竖边=沿箱长，H=竖高）；点选或悬停任意货物可查看详情。
               </span>
             )}
           </div>
@@ -846,7 +851,7 @@ export function PlanarDrawingView({
               <thead className="ind-subtle ind-text-secondary border-b ind-border sticky top-0">
                 <tr>
                   <th className="px-2 py-1.5 font-medium">号</th>
-                  <th className="px-2 py-1.5 font-medium">型号 / 摆放长×宽×高(mm)</th>
+                  <th className="px-2 py-1.5 font-medium">型号 / 摆法(横×纵×高 mm)</th>
                   <th className="px-2 py-1.5 font-medium text-right">订单</th>
                   <th className="px-2 py-1.5 font-medium text-right">本箱</th>
                   <th className="px-2 py-1.5 font-medium text-right">差异</th>
@@ -886,9 +891,9 @@ export function PlanarDrawingView({
                         </div>
                         <div
                           className="ind-text-secondary truncate max-w-[175px]"
-                          title={`实际摆放(沿箱长×沿箱宽×竖高): ${formatLegendPlacedDims(item)} mm`}
+                          title={`实际摆法(横=沿箱宽 × 纵=沿箱长 × 高=竖高): ${formatLegendPlacedDims(item)} mm`}
                         >
-                          摆 {formatLegendPlacedDims(item)}
+                          {formatLegendPlacedDims(item)}
                         </div>
                       </td>
                       <td className="px-2 py-1.5 text-right">{item.orderQty ?? '-'}</td>
