@@ -183,16 +183,22 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		})
 	}
 
-	// 2A. 混合整宽组合 + 混合货块候选（docs/08 §6.6–6.10 HYBRID 策略，与 S01-S08 并列择优）
-	heuristicRank := make([]individual, 0, len(strategies)+3)
+	// 2A. 2D 天际线多车道垂直货柱 + 整宽组合 + 平整顶面封顶（docs/08 §6.6–6.10 HYBRID 策略，与 S01-S08 并列择优）
+	heuristicRank := make([]individual, 0, len(strategies)+16)
 	if params.BlockBuild {
-		hybridProfiles := []PatternProfile{ProfileWidthBalanced, ProfileSingleModel, ProfileDepthFlush}
-		for _, prof := range hybridProfiles {
+		bounds := computeEffectiveBounds(req.Container, req.Rules)
+		refGroups, _ := buildGeometryGroups(strategies[0], bounds, params.Objective)
+		skyBudget := 28
+		if params.BudgetMode == "EVALUATIONS" {
+			skyBudget = maxInt(6, minInt(28, maxEvals/2))
+		}
+		skyPolicies := buildSkylinePolicies(refGroups, bounds, params.Objective, baseSeed, skyBudget)
+		for _, pol := range skyPolicies {
 			if exceeded, reason := budgetExceeded(); exceeded {
 				stopReason = reason
 				break
 			}
-			cand, ok := decodeHybridMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, prof, params.MaxContainers, params.MaxItemsPerStep)
+			cand, ok := decodeSkylineColumnMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, pol, params.MaxContainers, params.MaxItemsPerStep)
 			if !ok {
 				stopReason = "CANCELED"
 				break
@@ -206,6 +212,32 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
 				stopReason = "COMPLETED"
 				break
+			}
+		}
+
+		// 补充整宽组合直推候选（作为对照策略）
+		if bestCand == nil || !(len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1) {
+			hybridProfiles := []PatternProfile{ProfileWidthBalanced, ProfileSingleModel, ProfileDepthFlush}
+			for _, prof := range hybridProfiles {
+				if exceeded, reason := budgetExceeded(); exceeded {
+					stopReason = reason
+					break
+				}
+				cand, ok := decodeHybridMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, prof, params.MaxContainers, params.MaxItemsPerStep)
+				if !ok {
+					stopReason = "CANCELED"
+					break
+				}
+				evalCount++
+				if bestCand == nil || isBetterSolution(cand.metrics, bestCand.metrics, params.Objective, multiBox) {
+					cCopy := cand
+					bestCand = &cCopy
+					emitProgress(0, true)
+				}
+				if len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
+					stopReason = "COMPLETED"
+					break
+				}
 			}
 		}
 	}
