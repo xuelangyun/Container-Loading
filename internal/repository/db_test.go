@@ -29,10 +29,22 @@ func TestOpenDBMigrationSeedAndBackup(t *testing.T) {
 		t.Fatalf("expected ErrBuiltinProtected, got %v", err)
 	}
 
-	// 验证幂等写入 6 个测试订单
+	// 验证幂等写入 7 个测试订单（含 REAL-001 发电机实际装箱案例：9 种 / 182 件）
 	orders, err := store.ListOrders()
-	if err != nil || len(orders) != 6 {
-		t.Fatalf("expected 6 seeded orders, got %d (err=%v)", len(orders), err)
+	if err != nil || len(orders) != 7 {
+		t.Fatalf("expected 7 seeded orders, got %d (err=%v)", len(orders), err)
+	}
+	foundReal001 := false
+	for _, o := range orders {
+		if o.Name == "测试订单07-发电机实际装箱案例（40HQ·REAL-001）" {
+			foundReal001 = true
+			if o.ItemTypeCount != 9 || o.TotalQuantity != 182 {
+				t.Fatalf("unexpected REAL-001 order summary: types=%d qty=%d", o.ItemTypeCount, o.TotalQuantity)
+			}
+		}
+	}
+	if !foundReal001 {
+		t.Fatalf("expected seeded REAL-001 test order")
 	}
 
 	// 验证 VACUUM INTO 热备份 + 完整性检查
@@ -55,7 +67,7 @@ func TestOpenDBMigrationSeedAndBackup(t *testing.T) {
 	}
 	defer store2.Close()
 	orders2, _ := store2.ListOrders()
-	if len(orders2) != 6 {
+	if len(orders2) != 7 {
 		t.Fatalf("seed not idempotent: got %d orders", len(orders2))
 	}
 }
