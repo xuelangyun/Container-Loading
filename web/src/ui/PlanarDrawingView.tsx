@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   Download,
+  FileText,
+  ImageDown,
   Layers,
   Palette,
   Printer,
@@ -9,7 +11,9 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { OrderItem, Plan, Placement } from '../types';
+import { exportPlanarPdf } from '../utils/exportPdf';
 import {
+  buildPlanarExportSvg,
   buildPlanarLegend,
   computeLogicalLayers,
   projectPlacementToPlanarRect,
@@ -49,6 +53,7 @@ export function PlanarDrawingView({
   const [zoom, setZoom] = useState(1);
   const [activeLayerFilter, setActiveLayerFilter] = useState<number | null>(null);
   const [hovered, setHovered] = useState<Placement | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const svgContainerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -84,61 +89,120 @@ export function PlanarDrawingView({
   const doorX = padX + doorMinY * scale;
   const doorW = container.doorWidthMm * scale;
 
-  const handleExportSvg = () => {
-    const layerCount = Math.max(1, visibleLayers.length);
-    const gap = 28;
-    const totalW = layerCount * svgW + (layerCount - 1) * gap + 32;
-    const totalH = svgH + 72;
-
-    const parts: string[] = [
-      `<?xml version="1.0" encoding="UTF-8"?>`,
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH}" viewBox="0 0 ${totalW} ${totalH}">`,
-      `<rect x="0" y="0" width="${totalW}" height="${totalH}" fill="#ffffff"/>`,
-      `<text x="16" y="28" font-family="Microsoft YaHei, sans-serif" font-size="16" font-weight="700" fill="#0f172a">${orderName || `Plan #${plan.planId}`} · ${container.name} 第 ${plan.containerNo} 箱（共 ${placements.length} 件 · 利用率 ${(plan.summary.utilization * 100).toFixed(2)}%）</text>`,
-    ];
-
-    visibleLayers.forEach((ly, idx) => {
-      const ox = 16 + idx * (svgW + gap);
-      const oy = 46;
-      parts.push(`<g transform="translate(${ox}, ${oy})">`);
-      parts.push(
-        `<text x="${svgW / 2}" y="10" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="12" font-weight="600" fill="#1e293b">第 ${ly.layerNo} 层（${ly.placements.length} 件）</text>`,
-      );
-      parts.push(
-        `<rect x="${padX}" y="${padTop}" width="${baseWidthPx}" height="${baseHeightPx}" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>`,
-      );
-      parts.push(
-        `<line x1="${doorX}" y1="${padTop + baseHeightPx}" x2="${doorX + doorW}" y2="${padTop + baseHeightPx}" stroke="#16a34a" stroke-width="3"/>`,
-      );
-      parts.push(
-        `<text x="${padX + baseWidthPx / 2}" y="${padTop + baseHeightPx + 20}" text-anchor="middle" font-family="Microsoft YaHei, sans-serif" font-size="11" fill="#16803d">箱门 ↓ (${container.doorWidthMm}mm)</text>`,
-      );
-
-      for (const p of ly.placements) {
-        const r = projectPlacementToPlanarRect(p, container, baseWidthPx, padX, padTop);
-        const fill = bwMode ? '#ffffff' : `${legend.find((l) => l.itemCode === p.itemCode)?.color ?? '#93c5fd'}33`;
-        const stroke = bwMode ? '#0f172a' : (legend.find((l) => l.itemCode === p.itemCode)?.color ?? '#1e293b');
-        const label = displayNoByCode.get(p.itemCode) ?? p.itemCode;
-        parts.push(
-          `<rect x="${r.x.toFixed(1)}" y="${r.y.toFixed(1)}" width="${r.width.toFixed(1)}" height="${r.height.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`,
-        );
-        if (showNumbers) {
-          parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 4).toFixed(1)}" text-anchor="middle" font-family="Inter, Microsoft YaHei, sans-serif" font-size="${Math.max(9, Math.min(13, Math.min(r.width, r.height) * 0.45)).toFixed(0)}" font-weight="600" fill="#0f172a">${label}</text>`,
-          );
-        }
-      }
-      parts.push(`</g>`);
+  const createExportSvg = (overrideBaseWidthPx?: number) =>
+    buildPlanarExportSvg({
+      title: `${orderName || `Plan #${plan.planId}`} · ${container.name} 第 ${plan.containerNo} 箱（共 ${placements.length} 件 · 利用率 ${(plan.summary.utilization * 100).toFixed(2)}%）`,
+      container,
+      layers: visibleLayers,
+      legend,
+      displayNoByCode,
+      totalPlaced: placements.length,
+      totalLayerCount: layers.length,
+      bwMode,
+      showNumbers,
+      showDims,
+      baseWidthPx: overrideBaseWidthPx ?? baseWidthPx,
     });
 
-    parts.push(`</svg>`);
-    const blob = new Blob([parts.join('\n')], { type: 'image/svg+xml;charset=utf-8' });
+  const handleExportSvg = () => {
+    const { svg } = createExportSvg();
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `planar-layout-plan-${plan.planId}-box${plan.containerNo}.svg`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+  };
+
+  const handleExportPng = () => {
+    const { svg, width, height } = createExportSvg();
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const pixelRatio = 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(width * pixelRatio);
+      canvas.height = Math.round(height * pixelRatio);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(pixelRatio, pixelRatio);
+        ctx.drawImage(img, 0, 0, width, height);
+        const a = document.createElement('a');
+        a.href = canvas.toDataURL('image/png');
+        a.download = `planar-layout-plan-${plan.planId}-box${plan.containerNo}.png`;
+        a.click();
+      }
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+    };
+    img.src = url;
+  };
+
+  const handleExportPdf = async () => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const { svg, width, height } = createExportSvg(Math.max(210, baseWidthPx));
+      await exportPlanarPdf({
+        svg,
+        width,
+        height,
+        filename: `planar-layout-plan-${plan.planId}-box${plan.containerNo}.pdf`,
+      });
+    } catch (err) {
+      console.error('导出二维平面图 PDF 失败:', err);
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handlePrintPlanar = () => {
+    const { svg } = createExportSvg();
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentWindow?.document;
+    if (!doc) {
+      document.body.removeChild(iframe);
+      window.print();
+      return;
+    }
+
+    doc.open();
+    doc.write(`<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>二维平面装箱图 - ${orderName || `Plan #${plan.planId}`}</title>
+<style>
+  @page { size: landscape; margin: 10mm; }
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  svg { width: 100%; height: auto; max-height: 100vh; display: block; }
+</style>
+</head>
+<body>${svg}</body>
+</html>`);
+    doc.close();
+
+    window.setTimeout(() => {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+      window.setTimeout(() => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      }, 1500);
+    }, 150);
   };
 
   return (
@@ -231,15 +295,34 @@ export function PlanarDrawingView({
             type="button"
             onClick={handleExportSvg}
             className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="导出矢量 SVG 二维装箱图"
+            title="导出矢量 SVG 二维装箱图（含右侧型号图例与数量核对）"
           >
             <Download className="w-3.5 h-3.5" /> 导出 SVG
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={handleExportPng}
             className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="打印当前二维平面图"
+            title="导出高清 PNG 二维装箱图（含右侧型号图例与数量核对）"
+          >
+            <ImageDown className="w-3.5 h-3.5" /> 导出 PNG
+          </button>
+          <button
+            type="button"
+            disabled={exportingPdf}
+            onClick={() => {
+              void handleExportPdf();
+            }}
+            className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] disabled:opacity-50 flex items-center gap-1 cursor-pointer"
+            title="导出高清 A4 横向 PDF 二维装箱图（含右侧型号图例与数量核对）"
+          >
+            <FileText className="w-3.5 h-3.5" /> {exportingPdf ? '导出中...' : '导出 PDF'}
+          </button>
+          <button
+            type="button"
+            onClick={handlePrintPlanar}
+            className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
+            title="横向打印完整二维平面图（含右侧型号图例与数量核对）"
           >
             <Printer className="w-3.5 h-3.5" /> 打印
           </button>

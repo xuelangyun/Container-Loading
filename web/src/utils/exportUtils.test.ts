@@ -1,7 +1,14 @@
+import { jsPDF } from 'jspdf';
 import { describe, expect, it, vi } from 'vitest';
 import type { Plan } from '../types';
 import { buildPlanDxfString } from './exportDxf';
-import { wrapTextLines } from './exportPdf';
+import {
+  A4_LANDSCAPE_H_MM,
+  A4_LANDSCAPE_W_MM,
+  computeA4LandscapeFitRect,
+  exportPlanarPdf,
+  wrapTextLines,
+} from './exportPdf';
 import { resolveVideoBgColor, startCanvasVideoRecording } from './recordVideo';
 
 function makeSamplePlan(): Plan {
@@ -95,6 +102,60 @@ describe('Export utilities (DXF / PDF / Video)', () => {
 
     const multiPara = wrapTextLines('第一行\n第二行很长需要折行', 60, measure);
     expect(multiPara).toEqual(['第一行', '第二行很长需', '要折行']);
+  });
+
+  it('computeA4LandscapeFitRect preserves aspect ratio, centers inside A4 landscape, and clamps pixelRatio', () => {
+    // 3-layer 40HQ + right legend (~1294 x 1212) -> height-constrained inside 281 x 194 mm
+    const fitTall = computeA4LandscapeFitRect(1294, 1212, 8);
+    expect(fitTall.heightMm).toBeCloseTo(A4_LANDSCAPE_H_MM - 16, 4);
+    expect(fitTall.widthMm / fitTall.heightMm).toBeCloseTo(1294 / 1212, 4);
+    expect(fitTall.xMm).toBeCloseTo((A4_LANDSCAPE_W_MM - fitTall.widthMm) / 2, 4);
+    expect(fitTall.yMm).toBeCloseTo(8, 4);
+    expect(fitTall.pixelRatio).toBeGreaterThanOrEqual(2);
+    expect(Math.max(1294, 1212) * fitTall.pixelRatio).toBeLessThanOrEqual(4096.5);
+
+    // Very wide multi-layer layout (3200 x 900) -> width-constrained inside 281 x 194 mm
+    const fitWide = computeA4LandscapeFitRect(3200, 900, 8);
+    expect(fitWide.widthMm).toBeCloseTo(A4_LANDSCAPE_W_MM - 16, 4);
+    expect(fitWide.widthMm / fitWide.heightMm).toBeCloseTo(3200 / 900, 4);
+    expect(fitWide.yMm).toBeCloseTo((A4_LANDSCAPE_H_MM - fitWide.heightMm) / 2, 4);
+    expect(3200 * fitWide.pixelRatio).toBeLessThanOrEqual(4096.5);
+  });
+
+  it('exportPlanarPdf generates a real A4 landscape PDF with vector frame and embedded PNG', async () => {
+    const fakePng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const rasterizeSvg = vi.fn(
+      async (_svg: string, _w: number, _h: number, _ratio: number) => fakePng,
+    );
+
+    let savedFilename = '';
+    let pdfOutput = '';
+    let pageW = 0;
+    let pageH = 0;
+
+    const fit = await exportPlanarPdf({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" width="1294" height="1212"></svg>',
+      width: 1294,
+      height: 1212,
+      filename: 'planar-layout-plan-101-box1.pdf',
+      rasterizeSvg,
+      saveDoc: (doc: jsPDF, filename: string) => {
+        savedFilename = filename;
+        pageW = doc.internal.pageSize.getWidth();
+        pageH = doc.internal.pageSize.getHeight();
+        pdfOutput = doc.output('datauristring');
+      },
+    });
+
+    expect(rasterizeSvg).toHaveBeenCalledTimes(1);
+    expect(rasterizeSvg.mock.calls[0]?.[3]).toBe(fit.pixelRatio);
+    expect(savedFilename).toBe('planar-layout-plan-101-box1.pdf');
+    // 标准 A4 横向页面尺寸 (297 × 210 mm)
+    expect(pageW).toBeCloseTo(A4_LANDSCAPE_W_MM, 1);
+    expect(pageH).toBeCloseTo(A4_LANDSCAPE_H_MM, 1);
+    expect(pdfOutput.startsWith('data:application/pdf;')).toBe(true);
+    expect(pdfOutput.length).toBeGreaterThan(500);
   });
 
   it('recordVideo resolves dark/light background colors and releases stream tracks on error', () => {

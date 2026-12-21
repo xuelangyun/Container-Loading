@@ -413,3 +413,132 @@ export async function exportPlanPdf(opts: ExportPdfOptions): Promise<void> {
   });
   doc.save(`packing-guide-${plan.planId}-box${plan.containerNo}.pdf`);
 }
+
+export const A4_LANDSCAPE_W_MM = 297;
+export const A4_LANDSCAPE_H_MM = 210;
+
+export interface A4FitRect {
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  pixelRatio: number;
+}
+
+/**
+ * 计算二维平面装箱图在 A4 横向画布（297×210 mm）内的等比居中适配框与高清渲染倍率。
+ * 目标清晰度 300 DPI，同时将单边最大画布像素安全限制在 4096px 内以防浏览器 Canvas 分配失败。
+ */
+export function computeA4LandscapeFitRect(
+  svgWidth: number,
+  svgHeight: number,
+  marginMm = 8,
+): A4FitRect {
+  const safeW = Math.max(1, svgWidth);
+  const safeH = Math.max(1, svgHeight);
+  const safeMargin = Math.max(0, Math.min(30, marginMm));
+  const usableW = Math.max(10, A4_LANDSCAPE_W_MM - safeMargin * 2);
+  const usableH = Math.max(10, A4_LANDSCAPE_H_MM - safeMargin * 2);
+
+  const fitScale = Math.min(usableW / safeW, usableH / safeH);
+  const widthMm = safeW * fitScale;
+  const heightMm = safeH * fitScale;
+  const xMm = safeMargin + (usableW - widthMm) / 2;
+  const yMm = safeMargin + (usableH - heightMm) / 2;
+
+  // 300 DPI ≈ 11.811 px/mm；在 [2, 4] 之间自适应，并限制单边画布不超过 4096px
+  const pxPerMm300Dpi = 300 / 25.4;
+  const targetRatio = Math.max(
+    (widthMm * pxPerMm300Dpi) / safeW,
+    (heightMm * pxPerMm300Dpi) / safeH,
+  );
+  const maxSafeRatio = 4096 / Math.max(safeW, safeH);
+  const clamped = Math.min(4, Math.max(2, targetRatio), Math.max(1, maxSafeRatio));
+  const pixelRatio = Math.round(clamped * 100) / 100;
+
+  return { xMm, yMm, widthMm, heightMm, pixelRatio };
+}
+
+function rasterizeSvgToPngDataUrl(
+  svg: string,
+  width: number,
+  height: number,
+  pixelRatio: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width * pixelRatio));
+        canvas.height = Math.max(1, Math.round(height * pixelRatio));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          reject(new Error('无法创建 PDF 导出画布上下文'));
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(pixelRatio, pixelRatio);
+        ctx.drawImage(img, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/png');
+        URL.revokeObjectURL(url);
+        resolve(dataUrl);
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err instanceof Error ? err : new Error('二维平面图 PDF 渲染失败'));
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('无法加载二维平面图 SVG 进行 PDF 导出'));
+    };
+    img.src = url;
+  });
+}
+
+export interface ExportPlanarPdfOptions {
+  svg: string;
+  width: number;
+  height: number;
+  filename: string;
+  marginMm?: number;
+  /** 可选自定义 SVG 栅格化回调（便于单元测试或在无浏览器 Canvas 环境注入） */
+  rasterizeSvg?: (svg: string, width: number, height: number, pixelRatio: number) => Promise<string>;
+  /** 可选自定义保存回调（默认调用 doc.save(filename)，便于测试验证真实 PDF 输出） */
+  saveDoc?: (doc: jsPDF, filename: string) => void;
+}
+
+/**
+ * 导出高清 A4 横向 PDF 二维平面装箱图（含左侧多层平面图 + 右侧型号图例与数量核对）：
+ * - 页面规格：标准 A4 横向（297×210 mm），外框为矢量细线工程图框
+ * - 内容渲染：以约 300 DPI 无损 PNG 嵌入完整矢量 SVG（确保中文字体零乱码、细线与差异红字清晰）
+ */
+export async function exportPlanarPdf(opts: ExportPlanarPdfOptions): Promise<A4FitRect> {
+  const fit = computeA4LandscapeFitRect(opts.width, opts.height, opts.marginMm ?? 8);
+  const rasterize = opts.rasterizeSvg ?? rasterizeSvgToPngDataUrl;
+  const pngDataUrl = await rasterize(opts.svg, opts.width, opts.height, fit.pixelRatio);
+
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  // 矢量 A4 工程图纸外框（5mm 页边距）
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.25);
+  doc.rect(5, 5, A4_LANDSCAPE_W_MM - 10, A4_LANDSCAPE_H_MM - 10);
+
+  doc.addImage(pngDataUrl, 'PNG', fit.xMm, fit.yMm, fit.widthMm, fit.heightMm, undefined, 'FAST');
+  if (opts.saveDoc) {
+    opts.saveDoc(doc, opts.filename);
+  } else {
+    doc.save(opts.filename);
+  }
+  return fit;
+}

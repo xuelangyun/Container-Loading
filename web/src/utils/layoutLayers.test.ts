@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ContainerType, OrderItem, Placement } from '../types';
 import {
+  buildPlanarExportSvg,
   buildPlanarLegend,
   computeLogicalLayers,
   projectPlacementToPlanarRect,
@@ -134,5 +135,83 @@ describe('Logical Layers & 2D Planar Drawing Utilities (v2.5 §16A)', () => {
     expect(l1?.diff).toBe(1);
     expect(l6?.placedQty).toBe(1);
     expect(l6?.diff).toBe(-13);
+  });
+
+  it('exports planar SVG with the legend & quantity reconciliation table placed on the right side', () => {
+    const orderItems: OrderItem[] = [
+      {
+        code: '445-ODG9Xi',
+        name: 'KDE9800Enid & Co',
+        lengthMm: 920,
+        widthMm: 660,
+        heightMm: 820,
+        quantity: 2,
+        weightKg: null,
+        maxLoadKg: null,
+        value: null,
+        levelTag: 'ANY',
+        orientations: ['xyz', 'yxz'],
+        priority: 'NORMAL',
+        groupCode: '1',
+        unloadSeq: 0,
+      },
+      {
+        code: '445-SDG15X-1',
+        name: 'KDE18VT',
+        lengthMm: 1260,
+        widthMm: 710,
+        heightMm: 885,
+        quantity: 14,
+        weightKg: null,
+        maxLoadKg: null,
+        value: null,
+        levelTag: 'ANY',
+        orientations: ['xyz', 'yxz'],
+        priority: 'NORMAL',
+        groupCode: '6',
+        unloadSeq: 0,
+      },
+    ];
+
+    const placements: Placement[] = [
+      makePlacement({ id: '445-ODG9Xi-01', itemCode: '445-ODG9Xi', itemNo: 1, z: 0, seq: 1 }),
+      makePlacement({ id: '445-ODG9Xi-02', itemCode: '445-ODG9Xi', itemNo: 2, z: 820, seq: 2 }),
+      makePlacement({ id: '445-ODG9Xi-03', itemCode: '445-ODG9Xi', itemNo: 3, z: 1640, seq: 3 }),
+      makePlacement({ id: '445-SDG15X-1-01', itemCode: '445-SDG15X-1', itemNo: 1, x: 1000, y: 0, z: 0, l: 1260, w: 710, h: 885, seq: 4 }),
+    ];
+
+    const { layers } = computeLogicalLayers(placements, 1);
+    const { legend, displayNoByCode } = buildPlanarLegend(placements, orderItems);
+    const { svg, width, height } = buildPlanarExportSvg({
+      title: 'REAL-001 <测试> · 40HQ',
+      container: container40HQ,
+      layers,
+      legend,
+      displayNoByCode,
+      totalPlaced: placements.length,
+      totalLayerCount: layers.length,
+      bwMode: false,
+      showNumbers: true,
+      showDims: true,
+      baseWidthPx: 210,
+    });
+
+    // 右侧图例组应位于全部图层右侧
+    const legendMatch = svg.match(/id="planar-legend-panel" transform="translate\((\d+),\s*(\d+)\)"/);
+    expect(legendMatch).not.toBeNull();
+    const legendX = Number(legendMatch![1]);
+    expect(legendX).toBeGreaterThan(layers.length * 210);
+    expect(width).toBeGreaterThan(legendX + 400);
+    expect(height).toBeGreaterThan(300);
+
+    // 验证型号、XML 转义、数量差异与红字高亮均包含在导出 SVG 中
+    expect(svg).toContain('REAL-001 &lt;测试&gt; · 40HQ');
+    expect(svg).toContain('KDE9800Enid &amp; Co');
+    expect(svg).toContain('型号图例与数量核对（2 种）');
+    expect(svg).toContain('445-ODG9Xi');
+    expect(svg).toContain('445-SDG15X-1');
+    expect(svg).toContain('fill="#cf1322">+1<');
+    expect(svg).toContain('fill="#cf1322">-13<');
+    expect(svg).toContain('合计（逻辑 3 层）');
   });
 });
