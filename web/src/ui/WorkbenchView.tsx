@@ -26,6 +26,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  RotateCw,
   Route,
   Save,
   Scissors,
@@ -37,6 +38,7 @@ import {
   Smartphone,
   Square,
   Star,
+  Trash2,
   Undo2,
   Upload,
   Video,
@@ -52,14 +54,12 @@ import { SceneManager } from '../render/SceneManager';
 import { formatStepsLocal } from '../steps/stepFormatter';
 import { useAppStore } from '../store/useAppStore';
 import {
-  ALL_ORIENTATIONS,
   type BudgetMode,
   type CameraPreset,
   type ColorMode,
   type ContainerDisplayMode,
   type HoverInfo,
   type OrderItem,
-  type Orientation,
   type PathDisplayMode,
   type Plan,
   type Placement,
@@ -77,75 +77,21 @@ import {
   startCanvasVideoRecording,
   type VideoRecorderHandle,
 } from '../utils/recordVideo';
-import { applyOrient, validatePlanTS } from '../validator/validator';
+import {
+  computeDropZ,
+  reorderForLoading,
+  summarizePhysicsError,
+  trySafeAddUnplacedItem,
+  trySafeMovePlacement,
+  trySafeRemovePlacement,
+  trySafeRotatePlacement,
+  trySafeSlidePlacement,
+  trySafeSwapPlacements,
+  type SafeEditResult,
+  type SnapDirection,
+} from '../utils/safeEdit';
+import { validatePlanTS } from '../validator/validator';
 import { PlanarDrawingView } from './PlanarDrawingView';
-
-/** 计算一键落地/贴合下方最高支撑面的目标 Z 坐标 (mm) */
-function computeDropZ(target: Placement, all: Placement[]): number {
-  let maxTop = 0;
-  const x1 = target.x;
-  const x2 = target.x + target.l;
-  const y1 = target.y;
-  const y2 = target.y + target.w;
-  for (const other of all) {
-    if (other.id === target.id) continue;
-    const ox = Math.min(x2, other.x + other.l) - Math.max(x1, other.x);
-    const oy = Math.min(y2, other.y + other.w) - Math.max(y1, other.y);
-    if (ox > 0 && oy > 0) {
-      const top = other.z + other.h;
-      if (top <= target.z + Math.max(2, Math.floor(target.h * 0.5)) && top > maxTop) {
-        maxTop = top;
-      }
-    }
-  }
-  return maxTop;
-}
-
-/** 还原原始尺寸并按新姿态计算 (l, w, h) */
-function rotatePlacementOrient(p: Placement, nextOrient: Orientation, items?: OrderItem[]): Placement {
-  const matched = items?.find((it) => it.code === p.itemCode);
-  let orig: [number, number, number];
-  if (matched) {
-    orig = [matched.lengthMm, matched.widthMm, matched.heightMm];
-  } else {
-    switch (p.orient) {
-      case 'xyz': orig = [p.l, p.w, p.h]; break;
-      case 'xzy': orig = [p.l, p.h, p.w]; break;
-      case 'yxz': orig = [p.w, p.l, p.h]; break;
-      case 'yzx': orig = [p.h, p.l, p.w]; break;
-      case 'zxy': orig = [p.w, p.h, p.l]; break;
-      case 'zyx': orig = [p.h, p.w, p.l]; break;
-      default: orig = [p.l, p.w, p.h];
-    }
-  }
-  const dims = applyOrient(orig[0], orig[1], orig[2], nextOrient);
-  if (!dims) return p;
-  const [nl, nw, nh] = dims;
-  return { ...p, l: nl, w: nw, h: nh, orient: nextOrient };
-}
-
-/** 按物理装载顺序重排 seq 与 step，防止 3D 微调后触发 E08/E12 假阳性报错 */
-function reorderForLoading(placements: Placement[]): Placement[] {
-  const sorted = placements.slice().sort((a, b) => {
-    if (a.x !== b.x) return a.x - b.x;
-    if (a.z !== b.z) return a.z - b.z;
-    if (a.y !== b.y) return a.y - b.y;
-    return a.id.localeCompare(b.id);
-  });
-  let step = 0;
-  let lastKey = '';
-  let stepCount = 0;
-  return sorted.map((p, idx) => {
-    const key = `${p.itemCode}|${p.z}|${p.orient}`;
-    if (key !== lastKey || stepCount >= 12) {
-      step++;
-      stepCount = 0;
-      lastKey = key;
-    }
-    stepCount++;
-    return { ...p, seq: idx + 1, step };
-  });
-}
 
 const UNPLACED_REASON_LABELS: Record<string, string> = {
   TOO_LARGE: '货物大于箱体或无法通过箱门',
@@ -307,6 +253,9 @@ export function WorkbenchView() {
   selectedIdsRef.current = selectedIds;
   const cameraModeRef = useRef(cameraMode);
   cameraModeRef.current = cameraMode;
+  const orderItemsRef = useRef<OrderItem[]>([]);
+  orderItemsRef.current = orderDetail?.items ?? [];
+  const dragOriginRef = useRef<Placement[] | null>(null);
 
   const showToast = (text: string) => {
     setToastMsg(text);
@@ -344,8 +293,8 @@ export function WorkbenchView() {
   const evaluateDraft = (list: Placement[]): ValidationReport | null => {
     const plan = currentPlanRef.current;
     if (!plan) return null;
-    const reordered = reorderForLoading(list);
-    const report = validatePlanTS(plan.container, plan.rules, reordered, orderDetail?.items);
+    const reordered = reorderForLoading(list, plan.rules.maxItemsPerStep ?? 12);
+    const report = validatePlanTS(plan.container, plan.rules, reordered, orderItemsRef.current);
     setLiveReport(report);
     sceneRef.current?.setIssues(report.issues);
     return report;
@@ -396,9 +345,7 @@ export function WorkbenchView() {
         },
         onDragStart: () => {
           const cur = draftPlacementsRef.current;
-          if (cur) {
-            setDraftUndoStack((prev) => [...prev.slice(-19), cur.map((item) => ({ ...item }))]);
-          }
+          dragOriginRef.current = cur ? cur.map((item) => ({ ...item })) : null;
         },
         onDragChange: (updated) => {
           const cur = draftPlacementsRef.current;
@@ -411,10 +358,49 @@ export function WorkbenchView() {
           sm?.setHighlightColor(getHighlightColorForItem(updated.id, rep));
         },
         onDragEnd: (updated) => {
-          const cur = draftPlacementsRef.current;
-          if (!cur) return;
-          const rep = evaluateDraft(cur);
-          sm?.setHighlightColor(getHighlightColorForItem(updated.id, rep));
+          const plan = currentPlanRef.current;
+          const origin = dragOriginRef.current ?? draftPlacementsRef.current;
+          dragOriginRef.current = null;
+          if (!plan || !origin) return;
+          // 严格物理门禁：松手时校验 E01-E14，非法则自动回弹至拖动前合法位置
+          const res = trySafeMovePlacement(
+            plan.container,
+            plan.rules,
+            origin,
+            orderItemsRef.current,
+            updated.id,
+            updated.x,
+            updated.y,
+            updated.z,
+          );
+          if (res.ok) {
+            setDraftUndoStack((prev) => [...prev.slice(-19), origin]);
+            draftPlacementsRef.current = res.placements;
+            setDraftPlacements(res.placements);
+            setSelectedPlacement(res.selected ?? null);
+            setSelectedIds(res.selected ? [res.selected.id] : []);
+            setLiveReport(res.report);
+            sm?.syncAllPlacements(
+              res.placements,
+              res.report.issues,
+              res.selected?.id ?? null,
+              res.selected ? getHighlightColorForItem(res.selected.id, res.report) : undefined,
+            );
+            showToast(res.message);
+          } else {
+            draftPlacementsRef.current = origin;
+            setDraftPlacements(origin);
+            const restored = origin.find((p) => p.id === updated.id) ?? null;
+            setSelectedPlacement(restored);
+            const rep = evaluateDraft(origin);
+            sm?.syncAllPlacements(
+              origin,
+              rep?.issues ?? [],
+              restored?.id ?? null,
+              restored ? getHighlightColorForItem(restored.id, rep) : undefined,
+            );
+            showToast(`已自动回弹：${res.message}`);
+          }
         },
       });
       sm.setTheme(theme);
@@ -883,7 +869,7 @@ export function WorkbenchView() {
     }
   };
 
-  // 3D 微调模式操作
+  // 手动调整模式操作（3D 与 2D 共享同一份安全草稿，严格防穿模/防悬空/防超界）
   const toggleEditMode = () => {
     if (!currentPlan) return;
     if (!editMode) {
@@ -894,7 +880,7 @@ export function WorkbenchView() {
       setDraftUndoStack([]);
       setEditMode(true);
       evaluateDraft(copy);
-      showToast('已进入 3D 微调模式：点击货物拖动三轴微调');
+      showToast('已进入安全手动调整：所有移动/旋转/互换均受物理约束保护');
     } else {
       setEditMode(false);
       setDraftPlacements(null);
@@ -905,16 +891,102 @@ export function WorkbenchView() {
     }
   };
 
-  const mutateSelectedDraft = (mutator: (p: Placement, all: Placement[]) => Placement) => {
-    if (!editMode || !selectedPlacement || !draftPlacements) return;
-    setDraftUndoStack((prev) => [...prev.slice(-19), draftPlacements.map((x) => ({ ...x }))]);
-    const updated = mutator(selectedPlacement, draftPlacements);
-    const next = draftPlacements.map((x) => (x.id === updated.id ? updated : x));
-    setDraftPlacements(next);
-    draftPlacementsRef.current = next;
-    setSelectedPlacement(updated);
-    const rep = evaluateDraft(next);
-    sceneRef.current?.syncEditedPlacement(updated, rep?.issues, getHighlightColorForItem(updated.id, rep));
+  const applySafeEditResult = (res: SafeEditResult, snapshotBefore: Placement[]) => {
+    if (!res.ok) {
+      showToast(res.message);
+      return;
+    }
+    setDraftUndoStack((prev) => [...prev.slice(-19), snapshotBefore.map((x) => ({ ...x }))]);
+    setDraftPlacements(res.placements);
+    draftPlacementsRef.current = res.placements;
+    setSelectedPlacement(res.selected ?? null);
+    setSelectedIds(res.selected ? [res.selected.id] : []);
+    setLiveReport(res.report);
+    sceneRef.current?.syncAllPlacements(
+      res.placements,
+      res.report.issues,
+      res.selected?.id ?? null,
+      res.selected ? getHighlightColorForItem(res.selected.id, res.report) : undefined,
+    );
+    showToast(res.message);
+  };
+
+  const handleSafeMove = (id: string, x: number, y: number, z?: number) => {
+    if (!editMode || !currentPlan || !draftPlacements) return;
+    const res = trySafeMovePlacement(
+      currentPlan.container,
+      currentPlan.rules,
+      draftPlacements,
+      orderDetail?.items ?? [],
+      id,
+      x,
+      y,
+      z,
+    );
+    applySafeEditResult(res, draftPlacements);
+  };
+
+  const handleSafeSlide = (id: string, dir: SnapDirection, stepMm?: number) => {
+    if (!editMode || !currentPlan || !draftPlacements) return;
+    const res = trySafeSlidePlacement(
+      currentPlan.container,
+      currentPlan.rules,
+      draftPlacements,
+      orderDetail?.items ?? [],
+      id,
+      dir,
+      stepMm,
+    );
+    applySafeEditResult(res, draftPlacements);
+  };
+
+  const handleSafeRotate = (id: string) => {
+    if (!editMode || !currentPlan || !draftPlacements) return;
+    const res = trySafeRotatePlacement(
+      currentPlan.container,
+      currentPlan.rules,
+      draftPlacements,
+      orderDetail?.items ?? [],
+      id,
+    );
+    applySafeEditResult(res, draftPlacements);
+  };
+
+  const handleSafeSwap = (idA: string, idB: string) => {
+    if (!editMode || !currentPlan || !draftPlacements) return;
+    const res = trySafeSwapPlacements(
+      currentPlan.container,
+      currentPlan.rules,
+      draftPlacements,
+      orderDetail?.items ?? [],
+      idA,
+      idB,
+    );
+    applySafeEditResult(res, draftPlacements);
+  };
+
+  const handleSafeRemove = (id: string) => {
+    if (!editMode || !currentPlan || !draftPlacements) return;
+    const res = trySafeRemovePlacement(
+      currentPlan.container,
+      currentPlan.rules,
+      draftPlacements,
+      orderDetail?.items ?? [],
+      id,
+    );
+    applySafeEditResult(res, draftPlacements);
+  };
+
+  const handleSafeAdd = (itemCode: string) => {
+    if (!editMode || !currentPlan || !draftPlacements) return;
+    const res = trySafeAddUnplacedItem(
+      currentPlan.container,
+      currentPlan.rules,
+      draftPlacements,
+      orderDetail?.items ?? [],
+      itemCode,
+    );
+    applySafeEditResult(res, draftPlacements);
   };
 
   const undoDraft = () => {
@@ -948,10 +1020,16 @@ export function WorkbenchView() {
 
   const saveDraftAsDerived = async () => {
     if (!currentSolution || !currentPlan || !draftPlacements) return;
+    const reordered = reorderForLoading(draftPlacements, currentPlan.rules.maxItemsPerStep ?? 12);
+    const check = validatePlanTS(currentPlan.container, currentPlan.rules, reordered, orderDetail?.items ?? []);
+    if (!check.valid) {
+      setLiveReport(check);
+      setBanner({ type: 'err', text: `无法保存：${summarizePhysicsError(check)}` });
+      return;
+    }
     setSavingDraft(true);
     try {
-      const reordered = reorderForLoading(draftPlacements);
-      const derived = await api.deriveSolution(currentSolution.id, `手动微调 #${currentSolution.id}`, [
+      const derived = await api.deriveSolution(currentSolution.id, `手动调整 #${currentSolution.id}`, [
         { containerNo: currentPlan.containerNo, placements: reordered },
       ]);
       const [sols, full] = await Promise.all([
@@ -960,11 +1038,16 @@ export function WorkbenchView() {
       ]);
       setSolutions(sols);
       setCurrentSolution(full);
+      setEditMode(false);
+      setDraftPlacements(null);
+      draftPlacementsRef.current = null;
+      setDraftUndoStack([]);
+      setLiveReport(null);
       const targetPlan = full.plans?.find((p) => p.containerNo === currentPlan.containerNo) ?? full.plans?.[0];
       if (targetPlan) await selectPlanById(targetPlan.planId);
-      setBanner({ type: 'ok', text: `已保存为新派生方案 #${derived.id}（原方案保持不可变）` });
+      setBanner({ type: 'ok', text: `已保存为新方案 #${derived.id}（原方案保持不可变）` });
     } catch (e) {
-      setBanner({ type: 'err', text: e instanceof Error ? e.message : '保存微调方案失败' });
+      setBanner({ type: 'err', text: e instanceof Error ? e.message : '保存手动调整方案失败' });
     } finally {
       setSavingDraft(false);
     }
@@ -1340,8 +1423,9 @@ export function WorkbenchView() {
                   ? 'border-[#1677ff] bg-[#1677ff] text-white'
                   : 'ind-border hover:border-[#1677ff]'
               }`}
+              title="开启/退出简单化手动调整（严格受物理约束保护，3D与2D同步生效）"
             >
-              <Move className="w-3.5 h-3.5" /> {editMode ? '退出微调' : '3D微调'}
+              <Move className="w-3.5 h-3.5" /> {editMode ? '退出调整' : '手动调整'}
             </button>
           )}
 
@@ -1962,6 +2046,20 @@ export function WorkbenchView() {
                   setRightTab('detail');
                 }}
                 onHighlightCode={(code) => setHighlightedItemCode(code)}
+                editMode={editMode}
+                onToggleEditMode={toggleEditMode}
+                canUndo={draftUndoStack.length > 0}
+                savingDraft={savingDraft}
+                hasPhysicsErrors={Boolean(liveReport && !liveReport.valid)}
+                onSafeMove={(id, x, y) => handleSafeMove(id, x, y)}
+                onSafeSlide={handleSafeSlide}
+                onSafeRotate={handleSafeRotate}
+                onSafeSwap={handleSafeSwap}
+                onSafeRemove={handleSafeRemove}
+                onSafeAdd={handleSafeAdd}
+                onUndo={undoDraft}
+                onReset={resetDraft}
+                onSaveDraft={() => void saveDraftAsDerived()}
               />
             </div>
           )}
@@ -2064,12 +2162,12 @@ export function WorkbenchView() {
             })}
           </div>
 
-          {/* 3D 微调模式悬浮操作栏 */}
-          {editMode && (
+          {/* 3D 手动调整悬浮操作栏（严格受物理约束保护，非法移动自动回弹） */}
+          {editMode && viewportMode === '3D' && (
             <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 ind-panel border-2 border-[#1677ff] rounded-lg shadow-lg px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
-              <span className="font-semibold text-[#1677ff]">3D 微调模式</span>
+              <span className="font-semibold text-[#1677ff]">安全手动调整</span>
               <span className="ind-text-secondary">步进</span>
-              {[1, 10, 50].map((v) => (
+              {[10, 50].map((v) => (
                 <button
                   key={v}
                   onClick={() => setSnapMm(v)}
@@ -2083,28 +2181,29 @@ export function WorkbenchView() {
               {selectedPlacement && (
                 <>
                   <button
-                    onClick={() =>
-                      mutateSelectedDraft((p, all) => ({ ...p, z: computeDropZ(p, all) }))
-                    }
+                    onClick={() => {
+                      if (!draftPlacements) return;
+                      const dz = computeDropZ(selectedPlacement, draftPlacements);
+                      handleSafeMove(selectedPlacement.id, selectedPlacement.x, selectedPlacement.y, dz);
+                    }}
                     className="h-6 px-2 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
                   >
-                    <ArrowDownToLine className="w-3 h-3" /> 落地贴合
+                    <ArrowDownToLine className="w-3 h-3" /> 落地
                   </button>
-                  <select
-                    value={selectedPlacement.orient}
-                    onChange={(e) =>
-                      mutateSelectedDraft((p) =>
-                        rotatePlacementOrient(p, e.target.value as Orientation, orderDetail?.items),
-                      )
-                    }
-                    className="h-6 px-1.5 rounded border ind-border ind-subtle"
+                  <button
+                    onClick={() => handleSafeRotate(selectedPlacement.id)}
+                    className="h-6 px-2 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
+                    title="在允许朝向间安全旋转 90°"
                   >
-                    {ALL_ORIENTATIONS.map((o) => (
-                      <option key={o} value={o}>
-                        姿态 {o}
-                      </option>
-                    ))}
-                  </select>
+                    <RotateCw className="w-3 h-3" /> 旋转90°
+                  </button>
+                  <button
+                    onClick={() => handleSafeRemove(selectedPlacement.id)}
+                    className="h-6 px-2 rounded border border-red-300 dark:border-red-800 text-[#cf1322] dark:text-[#ff7875] hover:bg-red-500/10 flex items-center gap-1 cursor-pointer"
+                    title="移出本箱（上方无压货时允许）"
+                  >
+                    <Trash2 className="w-3 h-3" /> 移出
+                  </button>
                 </>
               )}
               <button
@@ -2122,10 +2221,10 @@ export function WorkbenchView() {
               </button>
               <button
                 onClick={() => void saveDraftAsDerived()}
-                disabled={savingDraft}
-                className="h-6 px-2.5 rounded bg-[#16803d] text-white font-medium flex items-center gap-1 cursor-pointer"
+                disabled={savingDraft || Boolean(liveReport && !liveReport.valid)}
+                className="h-6 px-2.5 rounded bg-[#16803d] text-white font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer"
               >
-                <Save className="w-3 h-3" /> {savingDraft ? '保存中...' : '保存为派生方案'}
+                <Save className="w-3 h-3" /> {savingDraft ? '保存中...' : '保存为新方案'}
               </button>
             </div>
           )}
@@ -2449,10 +2548,10 @@ export function WorkbenchView() {
                         </div>
                       </div>
 
-                      {/* 3D 微调模式下提供数值精调输入 */}
+                      {/* 安全调整模式下提供带物理门禁的数值精调输入 */}
                       {editMode && (
                         <div className="p-2.5 rounded border border-[#1677ff]/40 space-y-2">
-                          <div className="font-semibold text-[#1677ff]">坐标数值精调 (mm)</div>
+                          <div className="font-semibold text-[#1677ff]">坐标数值微调 (mm·受物理约束保护)</div>
                           <div className="grid grid-cols-3 gap-1.5">
                             {(['x', 'y', 'z'] as const).map((axis) => (
                               <label key={axis} className="space-y-0.5">
@@ -2464,7 +2563,10 @@ export function WorkbenchView() {
                                   onChange={(e) => {
                                     const val = Math.round(Number(e.target.value));
                                     if (!Number.isFinite(val)) return;
-                                    mutateSelectedDraft((p) => ({ ...p, [axis]: axis === 'z' ? Math.max(0, val) : val }));
+                                    const nx = axis === 'x' ? val : selectedPlacement.x;
+                                    const ny = axis === 'y' ? val : selectedPlacement.y;
+                                    const nz = axis === 'z' ? Math.max(0, val) : selectedPlacement.z;
+                                    handleSafeMove(selectedPlacement.id, nx, ny, nz);
                                   }}
                                   className="w-full h-7 px-1.5 rounded border ind-border ind-panel"
                                 />

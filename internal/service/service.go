@@ -259,6 +259,11 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 	}
 
 	source := "DERIVED"
+	itemByCode := make(map[string]model.OrderItem, len(orig.InputSnapshot.Items))
+	for _, it := range orig.InputSnapshot.Items {
+		it.Normalize()
+		itemByCode[it.Code] = it
+	}
 	if len(edits) > 0 {
 		source = "MANUAL"
 		editByNo := make(map[int][]model.Placement, len(edits))
@@ -270,7 +275,7 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 			if !ok {
 				continue
 			}
-			// 保留原记录中的精确克重与货值字段，防止前端往返精度丢失
+			// 保留原记录中的精确克重与货值字段，防止前端往返精度丢失；新补装的件自动继承订单快照元数据
 			origByID := make(map[string]model.Placement, len(fullPlans[i].Placements))
 			for _, op := range fullPlans[i].Placements {
 				origByID[op.ID] = op
@@ -287,6 +292,31 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 					if np.ValueMinor == nil {
 						np.ValueMinor = op.ValueMinor
 					}
+					if np.GroupCode == "" {
+						np.GroupCode = op.GroupCode
+					}
+				} else if ordIt, ok := itemByCode[np.ItemCode]; ok {
+					if np.WeightG == nil {
+						np.WeightG = ordIt.WeightG
+					}
+					if np.MaxLoadG == nil {
+						np.MaxLoadG = ordIt.MaxLoadG
+					}
+					if np.ValueMinor == nil {
+						np.ValueMinor = ordIt.ValueMinor
+					}
+					if np.LevelTag == "" {
+						np.LevelTag = ordIt.LevelTag
+					}
+					if np.Priority == "" {
+						np.Priority = ordIt.Priority
+					}
+					if np.GroupCode == "" {
+						np.GroupCode = ordIt.GroupCode
+					}
+					if np.UnloadSeq == 0 {
+						np.UnloadSeq = ordIt.UnloadSeq
+					}
 				}
 				if np.WeightG == nil && np.WeightKg != nil {
 					g := model.KgToGrams(*np.WeightKg)
@@ -296,9 +326,10 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 					g := model.KgToGrams(*np.MaxLoadKg)
 					np.MaxLoadG = &g
 				}
+				np.Normalize()
 				merged[j] = np
 			}
-			// 手工 3D 微调后按物理装载顺序 (X ASC, Z ASC, Y ASC) 重排 seq 与 step，防止误报 E08/E12
+			// 手工微调后按物理装载顺序 (X ASC, Z ASC, Y ASC) 重排 seq 与 step，防止误报 E08/E12
 			maxPerStep := orig.InputSnapshot.Rules.MaxItemsPerStep
 			if maxPerStep <= 0 {
 				maxPerStep = 12
@@ -308,12 +339,48 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 		}
 	}
 
+	// 手工增删货物后按订单快照自动重算未装清单，保证数量守恒（E13）
+	unplacedList := orig.Unplaced
+	if len(edits) > 0 && len(orig.InputSnapshot.Items) > 0 {
+		placedByCode := make(map[string]int, len(orig.InputSnapshot.Items))
+		for _, pl := range fullPlans {
+			for _, p := range pl.Placements {
+				placedByCode[p.ItemCode]++
+			}
+		}
+		origReasonByCode := make(map[string]model.UnplacedItem, len(orig.Unplaced))
+		for _, u := range orig.Unplaced {
+			origReasonByCode[u.ItemCode] = u
+		}
+		recomputed := make([]model.UnplacedItem, 0)
+		for _, it := range orig.InputSnapshot.Items {
+			rem := it.Quantity - placedByCode[it.Code]
+			if rem <= 0 {
+				continue
+			}
+			if prev, ok := origReasonByCode[it.Code]; ok {
+				prev.Quantity = rem
+				recomputed = append(recomputed, prev)
+			} else {
+				recomputed = append(recomputed, model.UnplacedItem{
+					ItemCode:      it.Code,
+					ItemName:      it.Name,
+					Quantity:      rem,
+					Priority:      it.Priority,
+					ReasonCode:    model.ReasonNoSpace,
+					ReasonMessage: "手工调整后移出箱外",
+				})
+			}
+		}
+		unplacedList = recomputed
+	}
+
 	rep, planReps := validator.ValidateSolutionSet(
 		orig.InputSnapshot.Container,
 		orig.InputSnapshot.Rules,
 		orig.InputSnapshot.Items,
 		fullPlans,
-		orig.Unplaced,
+		unplacedList,
 		orig.PartialResult,
 		false,
 	)
@@ -325,7 +392,7 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 	}
 	if name == "" {
 		if source == "MANUAL" {
-			name = fmt.Sprintf("%s (3D微调)", orig.Name)
+			name = fmt.Sprintf("%s (手动调整)", orig.Name)
 		} else {
 			name = fmt.Sprintf("%s (派生)", orig.Name)
 		}
@@ -341,7 +408,7 @@ func (s *PackingService) DeriveSolution(parentSetID int64, name string, edits []
 		*orig.InputSnapshot,
 		orig.ParamsSnapshot,
 		fullPlans,
-		orig.Unplaced,
+		unplacedList,
 		rep,
 		orig.PartialResult,
 	)

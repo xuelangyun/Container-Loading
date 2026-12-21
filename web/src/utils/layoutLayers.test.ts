@@ -204,12 +204,14 @@ describe('Logical Layers & 2D Planar Drawing Utilities (v2.5 §16A)', () => {
     expect(width).toBeGreaterThan(legendX + 400);
     expect(height).toBeGreaterThan(300);
 
-    // 验证型号、XML 转义、数量差异与红字高亮均包含在导出 SVG 中
+    // 验证型号、XML 转义、摆放长×宽×高、数量差异与红字高亮均包含在导出 SVG 中
     expect(svg).toContain('REAL-001 &lt;测试&gt; · 40HQ');
     expect(svg).toContain('KDE9800Enid &amp; Co');
     expect(svg).toContain('型号图例与数量核对（2 种）');
     expect(svg).toContain('445-ODG9Xi');
     expect(svg).toContain('445-SDG15X-1');
+    expect(svg).toContain('920×660×820');
+    expect(svg).toContain('1260×710×885');
     expect(svg).toContain('fill="#cf1322">+1<');
     expect(svg).toContain('fill="#cf1322">-13<');
     expect(svg).toContain('合计（逻辑 3 层）');

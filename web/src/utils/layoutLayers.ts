@@ -8,6 +8,14 @@ export interface LogicalLayerGroup {
   maxZ: number;
 }
 
+export interface PlacedDimStat {
+  l: number;
+  w: number;
+  h: number;
+  count: number;
+  orient: string;
+}
+
 export interface PlanarLegendItem {
   displayNo: string;
   itemCode: string;
@@ -20,6 +28,7 @@ export interface PlanarLegendItem {
   diff: number | null; // placedQty - orderQty; null when orderQty unknown
   color: string;
   orientsUsed: string[];
+  placedDims: PlacedDimStat[];
 }
 
 export interface PlanarRect {
@@ -140,12 +149,22 @@ export function buildPlanarLegend(
 } {
   const placedCountByCode = new Map<string, number>();
   const orientsByCode = new Map<string, Set<string>>();
+  const dimsByCode = new Map<string, Map<string, PlacedDimStat>>();
   const sampleByCode = new Map<string, Placement>();
 
   for (const p of placements) {
     placedCountByCode.set(p.itemCode, (placedCountByCode.get(p.itemCode) ?? 0) + 1);
     if (!orientsByCode.has(p.itemCode)) orientsByCode.set(p.itemCode, new Set());
     orientsByCode.get(p.itemCode)!.add(p.orient);
+    if (!dimsByCode.has(p.itemCode)) dimsByCode.set(p.itemCode, new Map());
+    const dimKey = `${p.l}x${p.w}x${p.h}`;
+    const dimMap = dimsByCode.get(p.itemCode)!;
+    const prev = dimMap.get(dimKey);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      dimMap.set(dimKey, { l: p.l, w: p.w, h: p.h, count: 1, orient: p.orient });
+    }
     if (!sampleByCode.has(p.itemCode)) sampleByCode.set(p.itemCode, p);
   }
 
@@ -178,6 +197,8 @@ export function buildPlanarLegend(
     const orderQty = ord ? ord.quantity : null;
     const diff = orderQty !== null ? placedQty - orderQty : null;
 
+    const placedDims = Array.from(dimsByCode.get(code)?.values() ?? []).sort((a, b) => b.count - a.count);
+
     return {
       displayNo,
       itemCode: code,
@@ -190,14 +211,28 @@ export function buildPlanarLegend(
       diff,
       color: getItemColorHex(code),
       orientsUsed: Array.from(orientsByCode.get(code) ?? []).sort(),
+      placedDims,
     };
   });
 
   return { legend, displayNoByCode };
 }
 
+/** 格式化单型号实际摆放的长×宽×高说明（沿箱长L × 沿箱宽W × 竖高H，单位mm） */
+export function formatLegendPlacedDims(item: PlanarLegendItem): string {
+  if (item.placedDims.length === 0) {
+    return `${item.lengthMm}×${item.widthMm}×${item.heightMm}`;
+  }
+  if (item.placedDims.length === 1) {
+    const d = item.placedDims[0];
+    return `${d.l}×${d.w}×${d.h}`;
+  }
+  return item.placedDims.map((d) => `${d.l}×${d.w}×${d.h}(${d.count})`).join(' / ');
+}
+
 export interface PlanarExportSvgOptions {
   title: string;
+  subtitle?: string;
   container: ContainerType;
   layers: LogicalLayerGroup[];
   legend: PlanarLegendItem[];
@@ -225,8 +260,9 @@ function truncateLabel(value: string, maxChars: number): string {
 }
 
 /**
- * 生成包含「左侧多层并排平面图 + 右侧型号图例与数量核对表」的完整矢量 SVG（docs/03 §16A / docs/08 §7.2）。
- * 严格依据正式 Placement 坐标按真实比例绘制，并确保 SVG 高度自动适配两侧较高者、所有文本经 XML 转义。
+ * 生成美观简洁的完整矢量 SVG（左侧多层并排平面图 + 右侧型号图例与数量核对）：
+ * - 严格按正式 Placement 坐标真实比例绘制，清晰标注实际摆放长×宽×高 (L×W×H)
+ * - 留白克制、层次分明，适合直接导出 PNG/SVG/A4 横向 PDF 打印给现场装柜使用
  */
 export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
   svg: string;
@@ -235,6 +271,7 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
 } {
   const {
     title,
+    subtitle,
     container,
     layers,
     legend,
@@ -246,106 +283,148 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
     showDims,
   } = opts;
 
-  const baseWidthPx = Math.max(140, Math.round(opts.baseWidthPx ?? 210));
+  const baseWidthPx = Math.max(160, Math.round(opts.baseWidthPx ?? 220));
   const scale = container.widthMm > 0 ? baseWidthPx / container.widthMm : 0.1;
-  const baseHeightPx = Math.max(120, Math.round(container.lengthMm * scale));
-  const padX = 16;
-  const padTop = 26;
-  const padBottom = 34;
-  const layerBoxW = baseWidthPx + padX * 2;
-  const layerBoxH = baseHeightPx + padTop + padBottom;
+  const baseHeightPx = Math.max(140, Math.round(container.lengthMm * scale));
+  const cardPadX = 14;
+  const cardTopHeaderH = 30;
+  const cardInnerPadTop = 10;
+  const cardBottomH = 26;
+  const layerCardW = baseWidthPx + cardPadX * 2;
+  const layerCardH = cardTopHeaderH + cardInnerPadTop + baseHeightPx + cardBottomH;
 
-  const outerPad = 20;
-  const headerH = 38;
-  const layerGap = 24;
+  const outerPad = 28;
+  const headerH = subtitle ? 52 : 40;
+  const footerNoteH = 24;
+  const layerGap = 20;
   const legendGap = 28;
-  const legendW = 452;
+  const legendW = 468;
 
   const layerCount = Math.max(1, layers.length);
-  const layersAreaW = layerCount * layerBoxW + (layerCount - 1) * layerGap;
+  const layersAreaW = layerCount * layerCardW + (layerCount - 1) * layerGap;
 
   // 右侧图例面板尺寸计算
-  const legendHeaderH = 34;
+  const legendHeaderH = 36;
   const legendColHeaderH = 26;
-  const legendRowH = 40;
-  const legendFooterH = 32;
+  const legendRowH = 44;
+  const legendFooterH = 34;
   const legendBodyRows = Math.max(1, legend.length);
   const legendH = legendHeaderH + legendColHeaderH + legendBodyRows * legendRowH + legendFooterH;
 
-  const contentH = Math.max(layerBoxH, legendH);
+  const contentH = Math.max(layerCardH, legendH);
   const totalW = outerPad * 2 + layersAreaW + legendGap + legendW;
-  const totalH = outerPad + headerH + contentH + outerPad;
+  const totalH = outerPad + headerH + contentH + footerNoteH + outerPad;
 
   const doorMinY = (container.widthMm - container.doorWidthMm) / 2;
-  const doorX = padX + doorMinY * scale;
+  const doorX = cardPadX + doorMinY * scale;
   const doorW = container.doorWidthMm * scale;
+  const rectTopY = cardTopHeaderH + cardInnerPadTop;
 
   const legendByCode = new Map(legend.map((l) => [l.itemCode, l]));
-  const fontSans = 'Microsoft YaHei, PingFang SC, Inter, sans-serif';
+  const fontSans = 'Microsoft YaHei, PingFang SC, Inter, Segoe UI, sans-serif';
   const fontMono = 'Consolas, Menlo, Monaco, monospace';
 
   const parts: string[] = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH}" viewBox="0 0 ${totalW} ${totalH}">`,
     `<rect x="0" y="0" width="${totalW}" height="${totalH}" fill="#ffffff"/>`,
+    // 顶部极简标题栏
     `<text x="${outerPad}" y="${outerPad + 18}" font-family="${fontSans}" font-size="16" font-weight="700" fill="#0f172a">${escapeXml(title)}</text>`,
-    `<line x1="${outerPad}" y1="${outerPad + headerH - 8}" x2="${totalW - outerPad}" y2="${outerPad + headerH - 8}" stroke="#e2e8f0" stroke-width="1"/>`,
   ];
 
-  // 1. 左侧：多层并排平面图
+  if (subtitle) {
+    parts.push(
+      `<text x="${outerPad}" y="${outerPad + 36}" font-family="${fontSans}" font-size="10.5" fill="#64748b">${escapeXml(subtitle)}</text>`,
+    );
+  }
+  const containerSpecText = `${container.name} · 内尺寸 ${container.lengthMm}×${container.widthMm}×${container.heightMm} mm · 门 ${container.doorWidthMm}×${container.doorHeightMm} mm`;
+  parts.push(
+    `<text x="${totalW - outerPad}" y="${outerPad + 18}" text-anchor="end" font-family="${fontSans}" font-size="10.5" fill="#475569">${escapeXml(containerSpecText)}</text>`,
+  );
+  parts.push(
+    `<line x1="${outerPad}" y1="${outerPad + headerH - 8}" x2="${totalW - outerPad}" y2="${outerPad + headerH - 8}" stroke="#e2e8f0" stroke-width="1"/>`,
+  );
+
+  // 1. 左侧：多层并排平面图卡片
   const contentTopY = outerPad + headerH;
   if (layers.length === 0) {
     parts.push(
-      `<rect x="${outerPad}" y="${contentTopY}" width="${layerBoxW}" height="${layerBoxH}" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>`,
+      `<rect x="${outerPad}" y="${contentTopY}" width="${layerCardW}" height="${layerCardH}" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>`,
     );
     parts.push(
-      `<text x="${outerPad + layerBoxW / 2}" y="${contentTopY + layerBoxH / 2}" text-anchor="middle" font-family="${fontSans}" font-size="12" fill="#64748b">当前方案暂无已装货物</text>`,
+      `<text x="${outerPad + layerCardW / 2}" y="${contentTopY + layerCardH / 2}" text-anchor="middle" font-family="${fontSans}" font-size="12" fill="#94a3b8">当前方案暂无已装货物</text>`,
     );
   } else {
     layers.forEach((ly, idx) => {
-      const ox = outerPad + idx * (layerBoxW + layerGap);
+      const ox = outerPad + idx * (layerCardW + layerGap);
       const oy = contentTopY;
       const zRange = ly.minZ === ly.maxZ ? `${ly.minZ}` : `${ly.minZ}~${ly.maxZ}`;
 
       parts.push(`<g transform="translate(${ox}, ${oy})">`);
+      // 清爽外层轻卡片
       parts.push(
-        `<text x="${layerBoxW / 2}" y="11" text-anchor="middle" font-family="${fontSans}" font-size="12" font-weight="700" fill="#0f172a">第 ${ly.layerNo} 层（${ly.placements.length} 件）</text>`,
+        `<rect x="0" y="0" width="${layerCardW}" height="${layerCardH}" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>`,
+      );
+      // 卡片抬头：左层号、右件数与Z高度
+      parts.push(
+        `<text x="${cardPadX}" y="20" font-family="${fontSans}" font-size="12" font-weight="700" fill="#0f172a">第 ${ly.layerNo} 层</text>`,
       );
       parts.push(
-        `<text x="${layerBoxW / 2}" y="22" text-anchor="middle" font-family="${fontSans}" font-size="9" fill="#64748b">箱内深处 X=0 · Z=${zRange}mm</text>`,
+        `<text x="${layerCardW - cardPadX}" y="20" text-anchor="end" font-family="${fontSans}" font-size="10" fill="#64748b">${ly.placements.length} 件 · Z=${zRange}</text>`,
       );
       parts.push(
-        `<rect x="${padX}" y="${padTop}" width="${baseWidthPx}" height="${baseHeightPx}" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>`,
+        `<line x1="${cardPadX}" y1="${cardTopHeaderH}" x2="${layerCardW - cardPadX}" y2="${cardTopHeaderH}" stroke="#f1f5f9" stroke-width="1"/>`,
+      );
+
+      // 集装箱内腔外轮廓
+      parts.push(
+        `<rect x="${cardPadX}" y="${rectTopY}" width="${baseWidthPx}" height="${baseHeightPx}" fill="#ffffff" stroke="#1e293b" stroke-width="1.8"/>`,
+      );
+      // 箱门开口绿线
+      parts.push(
+        `<line x1="${doorX.toFixed(1)}" y1="${rectTopY + baseHeightPx}" x2="${(doorX + doorW).toFixed(1)}" y2="${rectTopY + baseHeightPx}" stroke="#16a34a" stroke-width="3"/>`,
       );
       parts.push(
-        `<line x1="${doorX.toFixed(1)}" y1="${padTop + baseHeightPx}" x2="${(doorX + doorW).toFixed(1)}" y2="${padTop + baseHeightPx}" stroke="#16a34a" stroke-width="3.5"/>`,
-      );
-      parts.push(
-        `<text x="${padX + baseWidthPx / 2}" y="${padTop + baseHeightPx + 20}" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#16803d">箱门方向 ↓ (${container.doorWidthMm}mm)</text>`,
+        `<text x="${cardPadX + baseWidthPx / 2}" y="${rectTopY + baseHeightPx + 17}" text-anchor="middle" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#15803d">箱门 ↓</text>`,
       );
 
       for (const p of ly.placements) {
-        const r = projectPlacementToPlanarRect(p, container, baseWidthPx, padX, padTop);
+        const r = projectPlacementToPlanarRect(p, container, baseWidthPx, cardPadX, rectTopY);
         const itemColor = legendByCode.get(p.itemCode)?.color ?? '#3b82f6';
-        const fill = bwMode ? '#ffffff' : `${itemColor}33`;
-        const stroke = bwMode ? '#0f172a' : itemColor;
+        const fill = bwMode ? '#ffffff' : `${itemColor}22`;
+        const stroke = bwMode ? '#1e293b' : itemColor;
         const label = displayNoByCode.get(p.itemCode) ?? p.itemCode;
 
         parts.push(
-          `<rect x="${r.x.toFixed(1)}" y="${r.y.toFixed(1)}" width="${r.width.toFixed(1)}" height="${r.height.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1"/>`,
+          `<rect x="${r.x.toFixed(1)}" y="${r.y.toFixed(1)}" width="${r.width.toFixed(1)}" height="${r.height.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="0.9"/>`,
         );
 
-        const showDimsInside = showDims && r.width >= 32 && r.height >= 26;
+        const canShowFull3D = showDims && r.width >= 54 && r.height >= 28;
+        const canShow2Line3D = showDims && !canShowFull3D && r.width >= 34 && r.height >= 34;
+        const canShow2D = showDims && !canShowFull3D && !canShow2Line3D && r.width >= 32 && r.height >= 24;
+        const hasDims = canShowFull3D || canShow2Line3D || canShow2D;
+
         if (showNumbers && r.width >= 10 && r.height >= 10) {
-          const fs = Math.max(8, Math.min(13, Math.min(r.width, r.height) * 0.44));
-          const textY = r.y + r.height / 2 + (showDimsInside ? -2 : 3.5);
+          const fs = Math.max(8, Math.min(12.5, Math.min(r.width, r.height) * 0.42));
+          const textY = r.y + r.height / 2 + (canShow2Line3D ? -7 : hasDims ? -2 : 3.5);
           parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${textY.toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="${fs.toFixed(0)}" font-weight="600" fill="#0f172a">${escapeXml(label)}</text>`,
+            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${textY.toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="${fs.toFixed(0)}" font-weight="700" fill="#0f172a">${escapeXml(label)}</text>`,
           );
         }
-        if (showDimsInside) {
+        if (canShowFull3D) {
           parts.push(
-            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 10).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="7.5" fill="#334155">${p.l}×${p.w}</text>`,
+            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 9.5).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="7" fill="#334155">${p.l}×${p.w}×${p.h}</text>`,
+          );
+        } else if (canShow2Line3D) {
+          parts.push(
+            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 4).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="6.8" fill="#334155">${p.l}×${p.w}</text>`,
+          );
+          parts.push(
+            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 12.5).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="6.5" fill="#64748b">高${p.h}</text>`,
+          );
+        } else if (canShow2D) {
+          parts.push(
+            `<text x="${(r.x + r.width / 2).toFixed(1)}" y="${(r.y + r.height / 2 + 9.5).toFixed(1)}" text-anchor="middle" font-family="${fontSans}" font-size="6.8" fill="#475569">${p.l}×${p.w}</text>`,
           );
         }
       }
@@ -353,110 +432,101 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
     });
   }
 
-  // 2. 右侧：型号图例与数量核对面板
+  // 2. 右侧：美化精简版「型号图例与数量核对」面板
   const legendX = outerPad + layersAreaW + legendGap;
   const legendY = contentTopY;
 
   const colNoCenter = 24;
   const colModelX = 48;
-  const colOrderRight = 324;
-  const colPlacedRight = 382;
-  const colDiffRight = 438;
+  const colOrderRight = 342;
+  const colPlacedRight = 398;
+  const colDiffRight = 452;
 
   parts.push(`<g id="planar-legend-panel" transform="translate(${legendX}, ${legendY})">`);
-  // 外框背景
   parts.push(
-    `<rect x="0" y="0" width="${legendW}" height="${legendH}" rx="6" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>`,
+    `<rect x="0" y="0" width="${legendW}" height="${legendH}" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>`,
   );
-  // 面板标题栏
+  // 标题栏
   parts.push(
-    `<rect x="0" y="0" width="${legendW}" height="${legendHeaderH}" rx="6" fill="#f8fafc"/>`,
-  );
-  parts.push(
-    `<rect x="0" y="${legendHeaderH - 6}" width="${legendW}" height="6" fill="#f8fafc"/>`,
+    `<text x="14" y="23" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#0f172a">型号图例与数量核对（${legend.length} 种）</text>`,
   );
   parts.push(
-    `<line x1="0" y1="${legendHeaderH}" x2="${legendW}" y2="${legendHeaderH}" stroke="#cbd5e1" stroke-width="1"/>`,
-  );
-  parts.push(
-    `<text x="12" y="21" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#0f172a">型号图例与数量核对（${legend.length} 种）</text>`,
+    `<line x1="0" y1="${legendHeaderH}" x2="${legendW}" y2="${legendHeaderH}" stroke="#e2e8f0" stroke-width="1"/>`,
   );
 
   // 表头行
   const colHeaderTop = legendHeaderH;
   parts.push(
-    `<rect x="0" y="${colHeaderTop}" width="${legendW}" height="${legendColHeaderH}" fill="#f1f5f9"/>`,
+    `<rect x="1" y="${colHeaderTop}" width="${legendW - 2}" height="${legendColHeaderH}" fill="#f8fafc"/>`,
   );
   parts.push(
-    `<line x1="0" y1="${colHeaderTop + legendColHeaderH}" x2="${legendW}" y2="${colHeaderTop + legendColHeaderH}" stroke="#cbd5e1" stroke-width="1"/>`,
+    `<line x1="0" y1="${colHeaderTop + legendColHeaderH}" x2="${legendW}" y2="${colHeaderTop + legendColHeaderH}" stroke="#e2e8f0" stroke-width="1"/>`,
   );
   const colHeaderTextY = colHeaderTop + 17;
   parts.push(
-    `<text x="${colNoCenter}" y="${colHeaderTextY}" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#475569">号</text>`,
+    `<text x="${colNoCenter}" y="${colHeaderTextY}" text-anchor="middle" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">号</text>`,
   );
   parts.push(
-    `<text x="${colModelX}" y="${colHeaderTextY}" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#475569">型号 / 规格尺寸 (mm)</text>`,
+    `<text x="${colModelX}" y="${colHeaderTextY}" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">型号 / 摆放长×宽×高 (mm)</text>`,
   );
   parts.push(
-    `<text x="${colOrderRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#475569">订单</text>`,
+    `<text x="${colOrderRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">订单</text>`,
   );
   parts.push(
-    `<text x="${colPlacedRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#475569">本箱</text>`,
+    `<text x="${colPlacedRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">本箱</text>`,
   );
   parts.push(
-    `<text x="${colDiffRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#475569">差异</text>`,
+    `<text x="${colDiffRight}" y="${colHeaderTextY}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#64748b">差异</text>`,
   );
 
-  // 逐行图例明细
   const rowsTop = colHeaderTop + legendColHeaderH;
   let totalOrderKnown = true;
   let totalOrderQty = 0;
 
   if (legend.length === 0) {
     parts.push(
-      `<text x="${legendW / 2}" y="${rowsTop + 24}" text-anchor="middle" font-family="${fontSans}" font-size="11" fill="#64748b">暂无货物图例数据</text>`,
+      `<text x="${legendW / 2}" y="${rowsTop + 26}" text-anchor="middle" font-family="${fontSans}" font-size="11" fill="#94a3b8">暂无货物图例数据</text>`,
     );
   } else {
     legend.forEach((item, idx) => {
       const ry = rowsTop + idx * legendRowH;
       if (idx % 2 === 1) {
         parts.push(
-          `<rect x="1" y="${ry}" width="${legendW - 2}" height="${legendRowH}" fill="#f8fafc"/>`,
+          `<rect x="1" y="${ry}" width="${legendW - 2}" height="${legendRowH}" fill="#fafafa"/>`,
         );
       }
       if (idx > 0) {
         parts.push(
-          `<line x1="0" y1="${ry}" x2="${legendW}" y2="${ry}" stroke="#e2e8f0" stroke-width="1"/>`,
+          `<line x1="12" y1="${ry}" x2="${legendW - 12}" y2="${ry}" stroke="#f1f5f9" stroke-width="1"/>`,
         );
       }
 
-      // 编号徽章（与左侧平面图色块/边框一致）
+      // 编号圆角徽章
       const badgeSize = 22;
       const badgeX = colNoCenter - badgeSize / 2;
       const badgeY = ry + (legendRowH - badgeSize) / 2;
-      const badgeFill = bwMode ? '#ffffff' : `${item.color}30`;
-      const badgeStroke = bwMode ? '#0f172a' : item.color;
+      const badgeFill = bwMode ? '#ffffff' : `${item.color}26`;
+      const badgeStroke = bwMode ? '#1e293b' : item.color;
       parts.push(
-        `<rect x="${badgeX}" y="${badgeY}" width="${badgeSize}" height="${badgeSize}" rx="4" fill="${badgeFill}" stroke="${badgeStroke}" stroke-width="1.2"/>`,
+        `<rect x="${badgeX}" y="${badgeY}" width="${badgeSize}" height="${badgeSize}" rx="5" fill="${badgeFill}" stroke="${badgeStroke}" stroke-width="1.2"/>`,
       );
       parts.push(
         `<text x="${colNoCenter}" y="${badgeY + 15}" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#0f172a">${escapeXml(item.displayNo)}</text>`,
       );
 
-      // 型号编码 + 名称/尺寸
-      const codeLabel = truncateLabel(item.itemCode, 28);
-      const namePrefix = item.name && item.name !== item.itemCode ? `${item.name} · ` : '';
-      const orientSuffix = item.orientsUsed.length > 0 ? ` [${item.orientsUsed.join('/')}]` : '';
-      const subLabel = truncateLabel(
-        `${namePrefix}${item.lengthMm}×${item.widthMm}×${item.heightMm}${orientSuffix}`,
-        36,
-      );
+      // 第一行：编码 + 名称；第二行：实际摆放长×宽×高
+      const titleName =
+        item.name && item.name !== item.itemCode
+          ? `${item.itemCode} · ${item.name}`
+          : item.itemCode;
+      const codeLabel = truncateLabel(titleName, 30);
+      const dimsLabel = truncateLabel(`摆 ${formatLegendPlacedDims(item)}`, 40);
 
       parts.push(
-        `<text x="${colModelX}" y="${ry + 16}" font-family="${fontMono}" font-size="11" font-weight="700" fill="#0f172a">${escapeXml(codeLabel)}</text>`,
+        `<text x="${colModelX}" y="${ry + 18}" font-family="${fontMono}" font-size="10.8" font-weight="700" fill="#0f172a">${escapeXml(codeLabel)}</text>`,
       );
       parts.push(
-        `<text x="${colModelX}" y="${ry + 31}" font-family="${fontSans}" font-size="9.5" fill="#475569">${escapeXml(subLabel)}</text>`,
+        `<text x="${colModelX}" y="${ry + 33}" font-family="${fontSans}" font-size="9.5" fill="#475569">${escapeXml(dimsLabel)}</text>`,
       );
 
       // 订单 / 本箱 / 差异
@@ -469,11 +539,11 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
       const diffStr =
         item.diff === null ? '-' : item.diff > 0 ? `+${item.diff}` : String(item.diff);
       const diffFill =
-        item.diff === null ? '#64748b' : item.diff !== 0 ? '#cf1322' : '#16803d';
+        item.diff === null ? '#94a3b8' : item.diff !== 0 ? '#cf1322' : '#15803d';
 
-      const numY = ry + 24;
+      const numY = ry + 26;
       parts.push(
-        `<text x="${colOrderRight}" y="${numY}" text-anchor="end" font-family="${fontSans}" font-size="11" fill="#334155">${orderStr}</text>`,
+        `<text x="${colOrderRight}" y="${numY}" text-anchor="end" font-family="${fontSans}" font-size="11" fill="#475569">${orderStr}</text>`,
       );
       parts.push(
         `<text x="${colPlacedRight}" y="${numY}" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="700" fill="#0f172a">${item.placedQty}</text>`,
@@ -484,20 +554,20 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
     });
   }
 
-  // 底部合计汇总行
+  // 底部合计行
   const footerTop = rowsTop + legendBodyRows * legendRowH;
   parts.push(
-    `<rect x="1" y="${footerTop}" width="${legendW - 2}" height="${legendFooterH - 1}" rx="4" fill="#f1f5f9"/>`,
+    `<rect x="1" y="${footerTop}" width="${legendW - 2}" height="${legendFooterH - 1}" rx="6" fill="#f8fafc"/>`,
   );
   parts.push(
-    `<line x1="0" y1="${footerTop}" x2="${legendW}" y2="${footerTop}" stroke="#cbd5e1" stroke-width="1"/>`,
+    `<line x1="0" y1="${footerTop}" x2="${legendW}" y2="${footerTop}" stroke="#e2e8f0" stroke-width="1"/>`,
   );
-  const footerTextY = footerTop + 20;
+  const footerTextY = footerTop + 21;
   parts.push(
-    `<text x="12" y="${footerTextY}" font-family="${fontSans}" font-size="11" font-weight="700" fill="#0f172a">合计（逻辑 ${totalLayerCount} 层）</text>`,
+    `<text x="14" y="${footerTextY}" font-family="${fontSans}" font-size="11" font-weight="700" fill="#0f172a">合计（逻辑 ${totalLayerCount} 层）</text>`,
   );
   parts.push(
-    `<text x="${colOrderRight}" y="${footerTextY}" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="600" fill="#334155">${totalOrderKnown && legend.length > 0 ? totalOrderQty : '-'}</text>`,
+    `<text x="${colOrderRight}" y="${footerTextY}" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="600" fill="#475569">${totalOrderKnown && legend.length > 0 ? totalOrderQty : '-'}</text>`,
   );
   parts.push(
     `<text x="${colPlacedRight}" y="${footerTextY}" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="700" fill="#0f172a">${totalPlaced}</text>`,
@@ -505,17 +575,24 @@ export function buildPlanarExportSvg(opts: PlanarExportSvgOptions): {
   if (totalOrderKnown && legend.length > 0) {
     const totalDiff = totalPlaced - totalOrderQty;
     const totalDiffStr = totalDiff > 0 ? `+${totalDiff}` : String(totalDiff);
-    const totalDiffFill = totalDiff !== 0 ? '#cf1322' : '#16803d';
+    const totalDiffFill = totalDiff !== 0 ? '#cf1322' : '#15803d';
     parts.push(
       `<text x="${colDiffRight}" y="${footerTextY}" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="700" fill="${totalDiffFill}">${totalDiffStr}</text>`,
     );
   } else {
     parts.push(
-      `<text x="${colDiffRight}" y="${footerTextY}" text-anchor="end" font-family="${fontSans}" font-size="11" fill="#64748b">-</text>`,
+      `<text x="${colDiffRight}" y="${footerTextY}" text-anchor="end" font-family="${fontSans}" font-size="11" fill="#94a3b8">-</text>`,
     );
   }
 
   parts.push(`</g>`);
+
+  // 底部极简图注
+  const noteY = outerPad + headerH + contentH + 18;
+  parts.push(
+    `<text x="${outerPad}" y="${noteY}" font-family="${fontSans}" font-size="9.5" fill="#94a3b8">注：单位 mm · 摆放尺寸为 沿箱长(L) × 沿箱宽(W) × 竖高(H) · 上方为箱底(X=0)，下方绿线为箱门</text>`,
+  );
+
   parts.push(`</svg>`);
 
   return {

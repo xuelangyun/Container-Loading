@@ -1,12 +1,23 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowRight,
+  ArrowUp,
   Download,
   FileText,
   ImageDown,
   Layers,
+  Move,
   Palette,
+  Plus,
   Printer,
   RotateCcw,
+  RotateCw,
+  Save,
+  Trash2,
+  Undo2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -16,8 +27,10 @@ import {
   buildPlanarExportSvg,
   buildPlanarLegend,
   computeLogicalLayers,
+  formatLegendPlacedDims,
   projectPlacementToPlanarRect,
 } from '../utils/layoutLayers';
+import type { SnapDirection } from '../utils/safeEdit';
 
 export interface PlanarDrawingViewProps {
   plan: Plan;
@@ -28,14 +41,40 @@ export interface PlanarDrawingViewProps {
   highlightedItemCode: string | null;
   onSelectPlacement: (p: Placement) => void;
   onHighlightCode: (code: string | null) => void;
+  editMode?: boolean;
+  onToggleEditMode?: () => void;
+  canUndo?: boolean;
+  savingDraft?: boolean;
+  hasPhysicsErrors?: boolean;
+  onSafeMove?: (id: string, x: number, y: number) => void;
+  onSafeSlide?: (id: string, dir: SnapDirection, stepMm?: number) => void;
+  onSafeRotate?: (id: string) => void;
+  onSafeSwap?: (idA: string, idB: string) => void;
+  onSafeRemove?: (id: string) => void;
+  onSafeAdd?: (itemCode: string) => void;
+  onUndo?: () => void;
+  onReset?: () => void;
+  onSaveDraft?: () => void;
+}
+
+interface DragPreviewState {
+  id: string;
+  layerNo: number;
+  startClientX: number;
+  startClientY: number;
+  origX: number;
+  origY: number;
+  curX: number;
+  curY: number;
+  moved: boolean;
 }
 
 /**
- * M9 二维平面装箱图视图（docs/03 §16A & docs/08 §7）：
- * - 严格按正式 Placement 坐标与真实比例 (w × l) 绘制，严禁模拟数据或二次交换长宽
- * - 按逻辑堆叠层 (layerNo) 并排展示，同比例缩放，上方为箱内深处 (x=0)，下方为箱门 (x=L)
- * - 支持黑白工程图 / 彩色模式、编号与尺寸开关、缩放、导出 SVG、打印
- * - 右侧型号图例与订单数量差异表（0 正常，少装/多装红字警示），支持与 3D 视图双向选中高亮联动
+ * 二维平面装箱图视图（含摆放长×宽×高展示、美化简洁导出、严格物理约束手动调整）：
+ * - 严格按正式 Placement 坐标与真实比例 (w × l) 绘制
+ * - 默认清晰展示每件货物的实际摆放长×宽×高（沿箱长 L × 沿箱宽 W × 竖高 H）
+ * - 支持美化简洁的 SVG / PNG / A4 横向 PDF 导出与打印（左侧多层平面图 + 右侧型号图例与数量核对）
+ * - 支持简单化手动调整（拖动、一键贴靠、旋转 90°、互换位置、移出、自动补装），全部受 E01–E14 物理校验保护
  */
 export function PlanarDrawingView({
   plan,
@@ -46,17 +85,37 @@ export function PlanarDrawingView({
   highlightedItemCode,
   onSelectPlacement,
   onHighlightCode,
+  editMode = false,
+  onToggleEditMode,
+  canUndo = false,
+  savingDraft = false,
+  hasPhysicsErrors = false,
+  onSafeMove,
+  onSafeSlide,
+  onSafeRotate,
+  onSafeSwap,
+  onSafeRemove,
+  onSafeAdd,
+  onUndo,
+  onReset,
+  onSaveDraft,
 }: PlanarDrawingViewProps) {
   const [bwMode, setBwMode] = useState(false);
   const [showNumbers, setShowNumbers] = useState(true);
-  const [showDims, setShowDims] = useState(false);
+  const [showDims, setShowDims] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [activeLayerFilter, setActiveLayerFilter] = useState<number | null>(null);
   const [hovered, setHovered] = useState<Placement | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [swapSourceId, setSwapSourceId] = useState<string | null>(null);
+  const [dragState, setDragState] = useState<DragPreviewState | null>(null);
   const svgContainerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedItem = useMemo(
+    () => (selectedIds.length === 1 ? placements.find((p) => p.id === selectedIds[0]) ?? null : null),
+    [placements, selectedIds],
+  );
   const tol = plan.rules?.toleranceMm ?? 1;
 
   const { layers } = useMemo(
@@ -69,29 +128,42 @@ export function PlanarDrawingView({
     [placements, orderItems],
   );
 
+  const legendColorByCode = useMemo(
+    () => new Map(legend.map((l) => [l.itemCode, l.color])),
+    [legend],
+  );
+
   const visibleLayers = useMemo(
     () => (activeLayerFilter === null ? layers : layers.filter((l) => l.layerNo === activeLayerFilter)),
     [layers, activeLayerFilter],
   );
 
   const container = plan.container;
-  const baseWidthPx = Math.round(210 * zoom);
+  const baseWidthPx = Math.round(220 * zoom);
   const scale = container.widthMm > 0 ? baseWidthPx / container.widthMm : 0.1;
   const baseHeightPx = Math.max(120, Math.round(container.lengthMm * scale));
-  const padX = 16;
+  const padX = 14;
   const padTop = 14;
-  const padBottom = 34;
+  const padBottom = 28;
   const svgW = baseWidthPx + padX * 2;
   const svgH = baseHeightPx + padTop + padBottom;
 
-  // 箱门开口位置 (Y 方向居中)
   const doorMinY = (container.widthMm - container.doorWidthMm) / 2;
   const doorX = padX + doorMinY * scale;
   const doorW = container.doorWidthMm * scale;
 
+  // 实时计算当前方案利用率（手动调整时同步更新）
+  const liveUtilization = useMemo(() => {
+    const cVol = container.lengthMm * container.widthMm * container.heightMm;
+    if (cVol <= 0) return plan.summary.utilization;
+    const sumVol = placements.reduce((s, p) => s + p.l * p.w * p.h, 0);
+    return sumVol / cVol;
+  }, [container, placements, plan.summary.utilization]);
+
   const createExportSvg = (overrideBaseWidthPx?: number) =>
     buildPlanarExportSvg({
-      title: `${orderName || `Plan #${plan.planId}`} · ${container.name} 第 ${plan.containerNo} 箱（共 ${placements.length} 件 · 利用率 ${(plan.summary.utilization * 100).toFixed(2)}%）`,
+      title: `${orderName || `方案 #${plan.planId}`} · 第 ${plan.containerNo} 箱平面装箱图`,
+      subtitle: `本箱装入 ${placements.length} 件 · 体积利用率 ${(liveUtilization * 100).toFixed(2)}% · 逻辑 ${layers.length} 层`,
       container,
       layers: visibleLayers,
       legend,
@@ -101,7 +173,7 @@ export function PlanarDrawingView({
       bwMode,
       showNumbers,
       showDims,
-      baseWidthPx: overrideBaseWidthPx ?? baseWidthPx,
+      baseWidthPx: overrideBaseWidthPx ?? Math.max(220, baseWidthPx),
     });
 
   const handleExportSvg = () => {
@@ -148,7 +220,7 @@ export function PlanarDrawingView({
     if (exportingPdf) return;
     setExportingPdf(true);
     try {
-      const { svg, width, height } = createExportSvg(Math.max(210, baseWidthPx));
+      const { svg, width, height } = createExportSvg(Math.max(220, baseWidthPx));
       await exportPlanarPdf({
         svg,
         width,
@@ -205,14 +277,69 @@ export function PlanarDrawingView({
     }, 150);
   };
 
+  // 二维平面图直接鼠标拖拽（松手时走严格物理约束校验，绝不穿模/越界/悬空）
+  const beginPlanarDrag = (e: React.PointerEvent, p: Placement, layerNo: number) => {
+    if (!editMode || !onSafeMove || swapSourceId) return;
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    onSelectPlacement(p);
+    setDragState({
+      id: p.id,
+      layerNo,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: p.x,
+      origY: p.y,
+      curX: p.x,
+      curY: p.y,
+      moved: false,
+    });
+  };
+
+  const movePlanarDrag = (e: React.PointerEvent) => {
+    if (!dragState) return;
+    const dxPx = e.clientX - dragState.startClientX; // 对应 Y 轴（箱宽）
+    const dyPx = e.clientY - dragState.startClientY; // 对应 X 轴（箱长）
+    if (!dragState.moved && Math.hypot(dxPx, dyPx) < 4) return;
+    const snap = 10;
+    const nextY = Math.round((dragState.origY + dxPx / scale) / snap) * snap;
+    const nextX = Math.round((dragState.origX + dyPx / scale) / snap) * snap;
+    setDragState((prev) => (prev ? { ...prev, curX: nextX, curY: nextY, moved: true } : null));
+  };
+
+  const endPlanarDrag = () => {
+    if (!dragState) return;
+    const st = dragState;
+    setDragState(null);
+    if (st.moved && (st.curX !== st.origX || st.curY !== st.origY)) {
+      onSafeMove?.(st.id, st.curX, st.curY);
+    }
+  };
+
+  const handleBoxClick = (p: Placement) => {
+    if (editMode && swapSourceId) {
+      if (swapSourceId === p.id) {
+        setSwapSourceId(null);
+        return;
+      }
+      onSafeSwap?.(swapSourceId, p.id);
+      setSwapSourceId(null);
+      return;
+    }
+    onSelectPlacement(p);
+  };
+
+  const activeInfoItem = hovered ?? selectedItem;
+
   return (
     <div className="h-full w-full flex flex-col bg-[var(--color-page-bg)] text-[var(--color-text-primary)] overflow-hidden">
-      {/* 顶部二维工程图工具栏 */}
+      {/* 顶部简洁工具栏 */}
       <div className="px-3 py-2 border-b ind-border ind-panel flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="font-semibold flex items-center gap-1 mr-1">
             <Layers className="w-3.5 h-3.5 text-[#1677ff]" />
-            二维平面装箱图（{layers.length} 个逻辑层）
+            二维平面图（{layers.length} 层）
           </span>
           <button
             type="button"
@@ -223,7 +350,7 @@ export function PlanarDrawingView({
                 : 'ind-border ind-subtle'
             }`}
           >
-            全部层并排
+            全部层
           </button>
           {layers.map((ly) => (
             <button
@@ -242,6 +369,23 @@ export function PlanarDrawingView({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {onToggleEditMode && (
+            <button
+              type="button"
+              onClick={() => {
+                setSwapSourceId(null);
+                onToggleEditMode();
+              }}
+              className={`h-7 px-2.5 rounded border flex items-center gap-1 cursor-pointer font-medium ${
+                editMode
+                  ? 'border-[#1677ff] bg-[#1677ff] text-white'
+                  : 'ind-border hover:border-[#1677ff] text-[#1677ff]'
+              }`}
+              title="开启/退出简单化手动调整（严格受物理限制保护，防穿模防悬空）"
+            >
+              <Move className="w-3.5 h-3.5" /> {editMode ? '退出调整' : '手动调整'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setBwMode((v) => !v)}
@@ -252,15 +396,18 @@ export function PlanarDrawingView({
             }`}
             title="切换黑白工程图 / 彩色模式"
           >
-            <Palette className="w-3.5 h-3.5" /> {bwMode ? '黑白工程图' : '彩色图纸'}
+            <Palette className="w-3.5 h-3.5" /> {bwMode ? '黑白' : '彩色'}
           </button>
           <label className="flex items-center gap-1 px-2 h-7 rounded border ind-border ind-subtle cursor-pointer">
             <input type="checkbox" checked={showNumbers} onChange={(e) => setShowNumbers(e.target.checked)} />
             编号
           </label>
-          <label className="flex items-center gap-1 px-2 h-7 rounded border ind-border ind-subtle cursor-pointer">
+          <label
+            className="flex items-center gap-1 px-2 h-7 rounded border ind-border ind-subtle cursor-pointer"
+            title="在平面图货物块内显示实际摆放的长×宽×高 (mm)"
+          >
             <input type="checkbox" checked={showDims} onChange={(e) => setShowDims(e.target.checked)} />
-            尺寸
+            长×宽×高
           </label>
 
           <div className="flex items-center border ind-border rounded overflow-hidden">
@@ -295,17 +442,17 @@ export function PlanarDrawingView({
             type="button"
             onClick={handleExportSvg}
             className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="导出矢量 SVG 二维装箱图（含右侧型号图例与数量核对）"
+            title="导出美化简洁矢量 SVG（含右侧图例与摆放长宽高）"
           >
-            <Download className="w-3.5 h-3.5" /> 导出 SVG
+            <Download className="w-3.5 h-3.5" /> SVG
           </button>
           <button
             type="button"
             onClick={handleExportPng}
             className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="导出高清 PNG 二维装箱图（含右侧型号图例与数量核对）"
+            title="导出高清 PNG 图片（含右侧图例与摆放长宽高）"
           >
-            <ImageDown className="w-3.5 h-3.5" /> 导出 PNG
+            <ImageDown className="w-3.5 h-3.5" /> PNG
           </button>
           <button
             type="button"
@@ -314,27 +461,148 @@ export function PlanarDrawingView({
               void handleExportPdf();
             }}
             className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] disabled:opacity-50 flex items-center gap-1 cursor-pointer"
-            title="导出高清 A4 横向 PDF 二维装箱图（含右侧型号图例与数量核对）"
+            title="导出高清 A4 横向 PDF（含右侧图例与摆放长宽高）"
           >
-            <FileText className="w-3.5 h-3.5" /> {exportingPdf ? '导出中...' : '导出 PDF'}
+            <FileText className="w-3.5 h-3.5" /> {exportingPdf ? '导出中...' : 'PDF'}
           </button>
           <button
             type="button"
             onClick={handlePrintPlanar}
             className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="横向打印完整二维平面图（含右侧型号图例与数量核对）"
+            title="横向打印完整二维平面图"
           >
             <Printer className="w-3.5 h-3.5" /> 打印
           </button>
         </div>
       </div>
 
-      {/* 主体：左侧多层并排 SVG 图纸 + 右侧型号图例与数量差异 */}
+      {/* 手动调整简易工具栏（严格防穿模 / 防悬空 / 防超界） */}
+      {editMode && (
+        <div className="px-3 py-1.5 border-b border-[#1677ff]/30 bg-blue-500/5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-[#1677ff]">
+              安全微调（物理限制锁定）
+            </span>
+            {swapSourceId ? (
+              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium flex items-center gap-1.5">
+                请点击平面图中另一件货物与 {swapSourceId} 互换位置
+                <button
+                  type="button"
+                  onClick={() => setSwapSourceId(null)}
+                  className="underline cursor-pointer"
+                >
+                  取消
+                </button>
+              </span>
+            ) : selectedItem ? (
+              <>
+                <span className="px-2 py-0.5 rounded ind-panel border ind-border font-mono font-semibold tabular-nums">
+                  #{displayNoByCode.get(selectedItem.itemCode) ?? ''} {selectedItem.id} ({selectedItem.l}×{selectedItem.w}×{selectedItem.h})
+                </span>
+                <div className="flex items-center border ind-border rounded overflow-hidden ind-panel">
+                  <button
+                    type="button"
+                    onClick={() => onSafeSlide?.(selectedItem.id, 'left')}
+                    className="h-6 px-2 hover:bg-blue-500/10 flex items-center gap-0.5 cursor-pointer"
+                    title="往左贴靠（直到箱壁或相邻货物）"
+                  >
+                    <ArrowLeft className="w-3 h-3" /> 左靠
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSafeSlide?.(selectedItem.id, 'right')}
+                    className="h-6 px-2 border-l ind-border hover:bg-blue-500/10 flex items-center gap-0.5 cursor-pointer"
+                    title="往右贴靠（直到箱壁或相邻货物）"
+                  >
+                    右靠 <ArrowRight className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSafeSlide?.(selectedItem.id, 'rear')}
+                    className="h-6 px-2 border-l ind-border hover:bg-blue-500/10 flex items-center gap-0.5 cursor-pointer"
+                    title="往箱底贴靠"
+                  >
+                    <ArrowUp className="w-3 h-3" /> 靠底
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSafeSlide?.(selectedItem.id, 'door')}
+                    className="h-6 px-2 border-l ind-border hover:bg-blue-500/10 flex items-center gap-0.5 cursor-pointer"
+                    title="往箱门方向贴靠"
+                  >
+                    靠门 <ArrowDown className="w-3 h-3" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSafeRotate?.(selectedItem.id)}
+                  className="h-6 px-2 rounded border ind-border ind-panel hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
+                  title="在允许朝向间一键旋转 90°（不合法将自动阻止）"
+                >
+                  <RotateCw className="w-3 h-3" /> 旋转90°
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSwapSourceId(selectedItem.id)}
+                  className="h-6 px-2 rounded border ind-border ind-panel hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
+                  title="与另一件货物安全互换位置"
+                >
+                  <ArrowLeftRight className="w-3 h-3" /> 互换
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSafeRemove?.(selectedItem.id)}
+                  className="h-6 px-2 rounded border border-red-300 dark:border-red-800 text-[#cf1322] dark:text-[#ff7875] ind-panel hover:bg-red-500/10 flex items-center gap-1 cursor-pointer"
+                  title="移出本箱（仅允许上方无压货的货物）"
+                >
+                  <Trash2 className="w-3 h-3" /> 移出
+                </button>
+              </>
+            ) : (
+              <span className="ind-text-secondary">
+                点选任意货物块可直接拖动，或使用一键贴靠 / 旋转 / 互换 / 移出；右侧少装型号可点「+1」自动补装
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              className="h-6 px-2 rounded border ind-border ind-panel disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+            >
+              <Undo2 className="w-3 h-3" /> 撤销
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSwapSourceId(null);
+                onReset?.();
+              }}
+              className="h-6 px-2 rounded border ind-border ind-panel flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" /> 重置
+            </button>
+            <button
+              type="button"
+              onClick={onSaveDraft}
+              disabled={savingDraft || hasPhysicsErrors}
+              className="h-6 px-2.5 rounded bg-[#16803d] text-white font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+              title={hasPhysicsErrors ? '存在物理约束错误，无法保存' : '将手动调整结果保存为新派生方案'}
+            >
+              <Save className="w-3 h-3" /> {savingDraft ? '保存中...' : '保存为新方案'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 主体：左侧多层并排 SVG 图纸 + 右侧型号图例与数量核对 */}
       <div className="flex-1 min-h-0 flex flex-col xl:flex-row overflow-hidden">
         {/* 多层 SVG 工程图画布区 */}
         <div
           ref={svgContainerRef}
-          className="flex-1 min-w-0 min-h-0 overflow-auto p-4"
+          className="flex-1 min-w-0 min-h-0 overflow-auto p-4 flex flex-col justify-between"
         >
           {visibleLayers.length === 0 ? (
             <div className="h-full flex items-center justify-center text-xs ind-text-secondary">
@@ -358,10 +626,13 @@ export function PlanarDrawingView({
                     width={svgW}
                     height={svgH}
                     viewBox={`0 0 ${svgW} ${svgH}`}
-                    className="select-none rounded"
+                    className="select-none rounded touch-none"
                     style={{ background: bwMode ? '#ffffff' : 'var(--color-panel-subtle)' }}
+                    onPointerMove={movePlanarDrag}
+                    onPointerUp={endPlanarDrag}
+                    onPointerCancel={endPlanarDrag}
                   >
-                    {/* 集装箱外轮廓（粗线） */}
+                    {/* 集装箱外轮廓 */}
                     <rect
                       x={padX}
                       y={padTop}
@@ -369,74 +640,91 @@ export function PlanarDrawingView({
                       height={baseHeightPx}
                       fill={bwMode ? '#ffffff' : 'transparent'}
                       stroke={bwMode ? '#0f172a' : '#475569'}
-                      strokeWidth={2.2}
+                      strokeWidth={2}
                     />
 
-                    {/* 顶部箱底标识 (x = 0) */}
+                    {/* 顶部箱底简洁标注 */}
                     <text
                       x={padX + baseWidthPx / 2}
                       y={10}
                       textAnchor="middle"
                       fontSize={9}
-                      fill={bwMode ? '#334155' : '#64748b'}
+                      fill={bwMode ? '#475569' : '#64748b'}
                     >
-                      箱内最深处 (X=0) · 宽 {container.widthMm}mm
+                      箱底 · {container.lengthMm}×{container.widthMm}×{container.heightMm}mm
                     </text>
 
-                    {/* 底部箱门开口绿线 (x = L) */}
+                    {/* 底部箱门开口绿线 */}
                     <line
                       x1={doorX}
                       y1={padTop + baseHeightPx}
                       x2={doorX + doorW}
                       y2={padTop + baseHeightPx}
                       stroke="#16a34a"
-                      strokeWidth={3.5}
+                      strokeWidth={3.2}
                     />
                     <text
                       x={padX + baseWidthPx / 2}
-                      y={padTop + baseHeightPx + 18}
+                      y={padTop + baseHeightPx + 17}
                       textAnchor="middle"
-                      fontSize={10}
+                      fontSize={9.5}
                       fontWeight={600}
-                      fill="#16803d"
+                      fill="#15803d"
                     >
-                      箱门方向 ↓（门宽 {container.doorWidthMm}mm）
+                      箱门 ↓ ({container.doorWidthMm}mm)
                     </text>
 
                     {/* 货物真实比例矩形 */}
                     {ly.placements.map((p) => {
-                      const r = projectPlacementToPlanarRect(p, container, baseWidthPx, padX, padTop);
+                      const isDraggingThis = dragState?.id === p.id && dragState.moved;
+                      const renderPlacement = isDraggingThis
+                        ? { ...p, x: dragState.curX, y: dragState.curY }
+                        : p;
+                      const r = projectPlacementToPlanarRect(renderPlacement, container, baseWidthPx, padX, padTop);
                       const isSelected = selectedSet.has(p.id);
+                      const isSwapSrc = swapSourceId === p.id;
                       const isHlCode = highlightedItemCode === p.itemCode;
                       const dimmed = highlightedItemCode !== null && !isHlCode;
-                      const itemColor = legend.find((l) => l.itemCode === p.itemCode)?.color ?? '#3b82f6';
+                      const itemColor = legendColorByCode.get(p.itemCode) ?? '#3b82f6';
                       const dispNo = displayNoByCode.get(p.itemCode) ?? p.itemCode;
 
                       const fillColor = bwMode
-                        ? isSelected || isHlCode
+                        ? isSelected || isHlCode || isSwapSrc
                           ? '#dbeafe'
                           : '#ffffff'
+                        : isSwapSrc
+                          ? '#f59e0b66'
+                          : isSelected
+                            ? `${itemColor}78`
+                            : isHlCode
+                              ? `${itemColor}55`
+                              : `${itemColor}28`;
+
+                      const strokeColor = isSwapSrc
+                        ? '#d97706'
                         : isSelected
-                          ? `${itemColor}88`
-                          : isHlCode
-                            ? `${itemColor}66`
-                            : `${itemColor}30`;
+                          ? '#1677ff'
+                          : bwMode
+                            ? '#0f172a'
+                            : itemColor;
 
-                      const strokeColor = isSelected
-                        ? '#1677ff'
-                        : bwMode
-                          ? '#0f172a'
-                          : itemColor;
-
-                      const fontSize = Math.max(8, Math.min(13, Math.min(r.width, r.height) * 0.42));
+                      const canShowFull3D = showDims && r.width >= 54 && r.height >= 28;
+                      const canShow2Line3D = showDims && !canShowFull3D && r.width >= 34 && r.height >= 34;
+                      const canShow2D = showDims && !canShowFull3D && !canShow2Line3D && r.width >= 30 && r.height >= 24;
+                      const hasDims = canShowFull3D || canShow2Line3D || canShow2D;
+                      const fontSize = Math.max(8, Math.min(12.5, Math.min(r.width, r.height) * 0.42));
 
                       return (
                         <g
                           key={p.id}
-                          onClick={() => onSelectPlacement(p)}
+                          onClick={() => handleBoxClick(p)}
+                          onPointerDown={(e) => beginPlanarDrag(e, p, ly.layerNo)}
                           onMouseEnter={() => setHovered(p)}
                           onMouseLeave={() => setHovered((cur) => (cur?.id === p.id ? null : cur))}
-                          style={{ cursor: 'pointer', opacity: dimmed ? 0.25 : 1 }}
+                          style={{
+                            cursor: editMode ? (swapSourceId ? 'crosshair' : 'grab') : 'pointer',
+                            opacity: dimmed ? 0.22 : isDraggingThis ? 0.85 : 1,
+                          }}
                         >
                           <rect
                             x={r.x}
@@ -445,12 +733,13 @@ export function PlanarDrawingView({
                             height={r.height}
                             fill={fillColor}
                             stroke={strokeColor}
-                            strokeWidth={isSelected ? 2.2 : 1}
+                            strokeWidth={isSelected || isSwapSrc ? 2.2 : 1}
+                            strokeDasharray={isDraggingThis ? '4 2' : undefined}
                           />
                           {showNumbers && r.width >= 10 && r.height >= 10 && (
                             <text
                               x={r.x + r.width / 2}
-                              y={r.y + r.height / 2 + (showDims && r.height >= 26 ? -2 : 3.5)}
+                              y={r.y + r.height / 2 + (canShow2Line3D ? -7 : hasDims ? -2 : 3.5)}
                               textAnchor="middle"
                               fontSize={fontSize}
                               fontWeight={isSelected ? 700 : 600}
@@ -459,12 +748,45 @@ export function PlanarDrawingView({
                               {dispNo}
                             </text>
                           )}
-                          {showDims && r.width >= 32 && r.height >= 26 && (
+                          {canShowFull3D && (
                             <text
                               x={r.x + r.width / 2}
-                              y={r.y + r.height / 2 + 10}
+                              y={r.y + r.height / 2 + 9.5}
                               textAnchor="middle"
-                              fontSize={7.5}
+                              fontSize={7}
+                              fill={bwMode ? '#334155' : '#475569'}
+                            >
+                              {p.l}×{p.w}×{p.h}
+                            </text>
+                          )}
+                          {canShow2Line3D && (
+                            <>
+                              <text
+                                x={r.x + r.width / 2}
+                                y={r.y + r.height / 2 + 4}
+                                textAnchor="middle"
+                                fontSize={6.8}
+                                fill={bwMode ? '#334155' : '#475569'}
+                              >
+                                {p.l}×{p.w}
+                              </text>
+                              <text
+                                x={r.x + r.width / 2}
+                                y={r.y + r.height / 2 + 12.5}
+                                textAnchor="middle"
+                                fontSize={6.5}
+                                fill={bwMode ? '#64748b' : '#64748b'}
+                              >
+                                高{p.h}
+                              </text>
+                            </>
+                          )}
+                          {canShow2D && (
+                            <text
+                              x={r.x + r.width / 2}
+                              y={r.y + r.height / 2 + 9.5}
+                              textAnchor="middle"
+                              fontSize={6.8}
                               fill={bwMode ? '#334155' : '#64748b'}
                             >
                               {p.l}×{p.w}
@@ -479,20 +801,34 @@ export function PlanarDrawingView({
             </div>
           )}
 
-          {/* 底部悬停单件实时信息栏 */}
-          {hovered && (
-            <div className="mt-3 inline-flex flex-wrap items-center gap-3 px-3 py-1.5 rounded-md ind-panel border text-xs tabular-nums shadow-xs">
-              <span className="font-semibold text-[#1677ff]">{hovered.id}</span>
-              <span>型号：{hovered.itemCode}</span>
-              <span>摆放尺寸：{hovered.l}×{hovered.w}×{hovered.h} mm ({hovered.orient})</span>
-              <span>坐标：({hovered.x}, {hovered.y}, {hovered.z}) mm</span>
-              <span>第 {hovered.step} 步 · seq #{hovered.seq}</span>
-            </div>
-          )}
+          {/* 底部常驻单件摆放长宽高信息条 */}
+          <div className="mt-3 pt-2 border-t ind-border flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+            {activeInfoItem ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="font-semibold text-[#1677ff]">
+                  #{displayNoByCode.get(activeInfoItem.itemCode) ?? ''} {activeInfoItem.id}
+                </span>
+                <span>型号：{activeInfoItem.itemCode}</span>
+                <span className="font-medium">
+                  摆放长×宽×高：{activeInfoItem.l} × {activeInfoItem.w} × {activeInfoItem.h} mm
+                  <span className="ind-text-secondary font-normal ml-1">
+                    (沿箱长{activeInfoItem.l} · 沿箱宽{activeInfoItem.w} · 竖高{activeInfoItem.h})
+                  </span>
+                </span>
+                <span className="ind-text-secondary">
+                  坐标：({activeInfoItem.x}, {activeInfoItem.y}, {activeInfoItem.z}) mm
+                </span>
+              </div>
+            ) : (
+              <span className="ind-text-secondary">
+                鼠标悬停或点击任意货物可查看精确摆放长×宽×高（沿箱长 L × 沿箱宽 W × 竖高 H）；右上角点击「手动调整」可在不突破物理限制下微调。
+              </span>
+            )}
+          </div>
         </div>
 
-        {/* 右侧型号图例与订单数量差异表（§16A.3） */}
-        <aside className="xl:w-80 border-t xl:border-t-0 xl:border-l ind-border ind-panel flex flex-col min-h-0 shrink-0">
+        {/* 右侧型号图例与数量核对表 */}
+        <aside className="xl:w-96 border-t xl:border-t-0 xl:border-l ind-border ind-panel flex flex-col min-h-0 shrink-0">
           <div className="px-3 py-2.5 border-b ind-border flex items-center justify-between text-xs">
             <span className="font-semibold">型号图例与数量核对（{legend.length} 种）</span>
             {highlightedItemCode && (
@@ -510,7 +846,7 @@ export function PlanarDrawingView({
               <thead className="ind-subtle ind-text-secondary border-b ind-border sticky top-0">
                 <tr>
                   <th className="px-2 py-1.5 font-medium">号</th>
-                  <th className="px-2 py-1.5 font-medium">型号 / 尺寸(mm)</th>
+                  <th className="px-2 py-1.5 font-medium">型号 / 摆放长×宽×高(mm)</th>
                   <th className="px-2 py-1.5 font-medium text-right">订单</th>
                   <th className="px-2 py-1.5 font-medium text-right">本箱</th>
                   <th className="px-2 py-1.5 font-medium text-right">差异</th>
@@ -520,6 +856,7 @@ export function PlanarDrawingView({
                 {legend.map((item) => {
                   const active = highlightedItemCode === item.itemCode;
                   const diffBad = item.diff !== null && item.diff !== 0;
+                  const canAddOne = editMode && onSafeAdd && item.diff !== null && item.diff < 0;
                   return (
                     <tr
                       key={item.itemCode}
@@ -541,24 +878,46 @@ export function PlanarDrawingView({
                         </span>
                       </td>
                       <td className="px-2 py-1.5">
-                        <div className="font-mono font-semibold truncate max-w-[130px]" title={item.itemCode}>
+                        <div className="font-mono font-semibold truncate max-w-[175px]" title={`${item.itemCode} ${item.name}`}>
                           {item.itemCode}
+                          {item.name !== item.itemCode && (
+                            <span className="font-sans font-normal ind-text-secondary ml-1">{item.name}</span>
+                          )}
                         </div>
-                        <div className="ind-text-secondary truncate max-w-[130px]" title={item.name}>
-                          {item.name !== item.itemCode ? `${item.name} · ` : ''}
-                          {item.lengthMm}×{item.widthMm}×{item.heightMm}
+                        <div
+                          className="ind-text-secondary truncate max-w-[175px]"
+                          title={`实际摆放(沿箱长×沿箱宽×竖高): ${formatLegendPlacedDims(item)} mm`}
+                        >
+                          摆 {formatLegendPlacedDims(item)}
                         </div>
                       </td>
                       <td className="px-2 py-1.5 text-right">{item.orderQty ?? '-'}</td>
                       <td className="px-2 py-1.5 text-right font-semibold">{item.placedQty}</td>
-                      <td
-                        className={`px-2 py-1.5 text-right font-semibold ${
-                          diffBad
-                            ? 'text-[#cf1322] dark:text-[#ff7875]'
-                            : 'text-[#16803d] dark:text-[#52c41a]'
-                        }`}
-                      >
-                        {item.diff === null ? '-' : item.diff > 0 ? `+${item.diff}` : String(item.diff)}
+                      <td className="px-2 py-1.5 text-right font-semibold">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <span
+                            className={
+                              diffBad
+                                ? 'text-[#cf1322] dark:text-[#ff7875]'
+                                : 'text-[#16803d] dark:text-[#52c41a]'
+                            }
+                          >
+                            {item.diff === null ? '-' : item.diff > 0 ? `+${item.diff}` : String(item.diff)}
+                          </span>
+                          {canAddOne && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSafeAdd(item.itemCode);
+                              }}
+                              className="h-5 px-1.5 rounded border border-[#1677ff] text-[#1677ff] hover:bg-[#1677ff] hover:text-white text-[10px] font-medium inline-flex items-center gap-0.5 cursor-pointer"
+                              title={`自动找箱内合法空位补装 1 件 ${item.itemCode}`}
+                            >
+                              <Plus className="w-2.5 h-2.5" />1
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -568,7 +927,7 @@ export function PlanarDrawingView({
           </div>
           <div className="px-3 py-2 border-t ind-border ind-subtle text-[11px] ind-text-secondary flex items-center justify-between tabular-nums">
             <span>本箱合计：{placements.length} 件</span>
-            <span>逻辑层数：{layers.length} 层</span>
+            <span>利用率：{(liveUtilization * 100).toFixed(2)}%</span>
           </div>
         </aside>
       </div>
