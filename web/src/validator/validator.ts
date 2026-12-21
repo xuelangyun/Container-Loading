@@ -109,6 +109,7 @@ export function validatePlanTS(
     topPolicy: rawRules.topPolicy ?? 'NO_CARGO_ABOVE',
     topMustBeRaised: rawRules.topMustBeRaised ?? false,
     strictWeightRequired: rawRules.strictWeightRequired ?? false,
+    allowLiftInsideDoor: rawRules.allowLiftInsideDoor ?? false,
     maxItemsPerStep: rawRules.maxItemsPerStep ?? 12,
     cogLimit: rawRules.cogLimit ?? { x: 0.1, y: 0.05 },
     clearanceMm: rawRules.clearanceMm ?? { rear: 0, left: 0, right: 0, top: 0, door: 0 },
@@ -287,7 +288,11 @@ export function validatePlanTS(
     const effDoorW = container.doorWidthMm - 2 * rules.clearanceMm.door;
     const effDoorH = container.doorHeightMm - rules.clearanceMm.door;
     for (const p of placements) {
-      if (
+      if (rules.allowLiftInsideDoor) {
+        if (p.w > effDoorW || p.h > effDoorH || p.z < 0) {
+          addErr('E09', [p.id], `货物 ${p.id} 单件尺寸无法通过门口`);
+        }
+      } else if (
         2 * p.y < container.widthMm - effDoorW ||
         2 * (p.y + p.w) > container.widthMm + effDoorW ||
         p.z < 0 ||

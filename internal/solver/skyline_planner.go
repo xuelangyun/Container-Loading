@@ -384,16 +384,18 @@ func raiseSkylineSegment(segs []skylineSeg, idx int) ([]skylineSeg, bool) {
 
 // skylinePolicy 控制单次多车道天际线 + 整宽组合 + 顶面回填求解的通用策略参数（无任何案例硬编码）。
 type skylinePolicy struct {
-	name            string
-	groupWeight     []float64 // 各几何组的优先级权重 [0, 1]
-	shortFloorCap   int       // 短柱组（满安全层后顶部可叠放他件）允许占用的最大底面柱数，<=0 不限
-	immediateTopCap bool      // 短柱落地后是否立即用兼容中小件封顶
-	preferMaxCount  bool      // 评分是否侧重单位底面件数密度（兼顾高件数与高体积）
-	allowLaneSplit  bool      // 是否允许非断头台多车道交错推进
-	topCapPreferVol bool      // 顶面封顶优先体积还是优先件数
-	maxBlockRows    int       // 单型号满宽块单次最大连续排数（0=不限）
-	sameModelOnly   bool      // 严格同型号垂直堆叠：杜绝跨型号上下混摞
-	freeMix         bool      // 极限利用率混摞模式：弱化同型号惩罚并允许多轮顶面封顶
+	name                 string
+	groupWeight          []float64 // 各几何组的优先级权重 [0, 1]
+	shortFloorCap        int       // 短柱组（满安全层后顶部可叠放他件）允许占用的最大底面柱数，<=0 不限
+	deferShortGroups     bool      // 优先排满 3 层满高组，短柱组延后到满高组放不下时再填充
+	fullWidthBlocksFirst bool      // 阶段 0 先沿整宽放置满宽规则块（宽度>=92%），保持箱宽前沿齐平
+	immediateTopCap      bool      // 短柱落地后是否立即用兼容中小件封顶
+	preferMaxCount       bool      // 评分是否侧重单位底面件数密度（兼顾高件数与高体积）
+	allowLaneSplit       bool      // 是否允许非断头台多车道交错推进
+	topCapPreferVol      bool      // 顶面封顶优先体积还是优先件数
+	maxBlockRows         int       // 单型号满宽块单次最大连续排数（0=不限）
+	sameModelOnly        bool      // 严格同型号垂直堆叠：杜绝跨型号上下混摞
+	freeMix              bool      // 极限利用率混摞模式：弱化同型号惩罚并允许多轮顶面封顶
 }
 
 // buildSkylinePolicies 为任意订单构造一组多样化、确定性的几何组级天际线策略。
@@ -496,14 +498,18 @@ func buildSkylinePolicies(
 	}
 
 	policies := []skylinePolicy{
+		{name: "short_imm_vol", groupWeight: wShortFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "height_def", groupWeight: wHeightEff, immediateTopCap: false, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "height_imm", groupWeight: wHeightEff, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "fw_count_imm_bal", groupWeight: wCountDensity, fullWidthBlocksFirst: true, deferShortGroups: true, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false},
+		{name: "fw_short_imm_cnt_mix", groupWeight: wShortFirst, fullWidthBlocksFirst: true, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false, freeMix: true},
 		{name: "short_imm_vol_mix", groupWeight: wShortFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true, freeMix: true},
-		{name: "height_imm_bal", groupWeight: wHeightEff, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "height_def_bal", groupWeight: wHeightEff, immediateTopCap: false, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "short_imm_cnt_mix", groupWeight: wShortFirst, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false, freeMix: true},
 		{name: "count_imm_mix", groupWeight: wCountDensity, immediateTopCap: true, preferMaxCount: true, allowLaneSplit: true, topCapPreferVol: false, freeMix: true},
-		{name: "bulk_imm_bal", groupWeight: wBulkFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
-		{name: "vol_imm_mix", groupWeight: wVolOrVal, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true, freeMix: true},
-		{name: "height_fullwidth", groupWeight: wHeightEff, immediateTopCap: true, allowLaneSplit: false, topCapPreferVol: true},
+		{name: "vol_imm", groupWeight: wVolOrVal, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "bulk_imm", groupWeight: wBulkFirst, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "fw_height_imm_bal", groupWeight: wHeightEff, fullWidthBlocksFirst: true, deferShortGroups: true, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true},
+		{name: "fw_short_imm_vol_mix", groupWeight: wShortFirst, fullWidthBlocksFirst: true, immediateTopCap: true, allowLaneSplit: true, topCapPreferVol: true, freeMix: true},
+		{name: "height_fullwidth", groupWeight: wHeightEff, fullWidthBlocksFirst: true, immediateTopCap: true, allowLaneSplit: false, topCapPreferVol: true},
 	}
 
 	// 若存在短柱组，自动增加几个通用比例配额档位（35%/50%/65%/80% 柱数上限 + 立即封顶），寻找最佳 2层/3层 平衡点
@@ -515,6 +521,17 @@ func buildSkylinePolicies(
 			}
 			policies = append(policies,
 				skylinePolicy{
+					name:                 fmt.Sprintf("fw_shortcap_%d_imm_cnt", capCols),
+					groupWeight:          wCountDensity,
+					shortFloorCap:        capCols,
+					fullWidthBlocksFirst: true,
+					immediateTopCap:      true,
+					preferMaxCount:       true,
+					allowLaneSplit:       true,
+					topCapPreferVol:      false,
+					freeMix:              true,
+				},
+				skylinePolicy{
 					name:            fmt.Sprintf("shortcap_%d_imm_mix", capCols),
 					groupWeight:     wShortFirst,
 					shortFloorCap:   capCols,
@@ -522,15 +539,6 @@ func buildSkylinePolicies(
 					allowLaneSplit:  true,
 					topCapPreferVol: true,
 					freeMix:         true,
-				},
-				skylinePolicy{
-					name:            fmt.Sprintf("height_shortcap_%d_bal", capCols),
-					groupWeight:     wHeightEff,
-					shortFloorCap:   capCols,
-					immediateTopCap: true,
-					preferMaxCount:  true,
-					allowLaneSplit:  true,
-					topCapPreferVol: false,
 				},
 			)
 		}
@@ -552,14 +560,16 @@ func buildSkylinePolicies(
 			capCols = 1 + rng.Intn(maxShortCols)
 		}
 		policies = append(policies, skylinePolicy{
-			name:            fmt.Sprintf("rand_grp_%d", len(policies)),
-			groupWeight:     rw,
-			shortFloorCap:   capCols,
-			immediateTopCap: rng.Intn(4) != 0,
-			preferMaxCount:  rng.Intn(2) == 0,
-			allowLaneSplit:  rng.Intn(5) != 0,
-			topCapPreferVol: rng.Intn(2) == 0,
-			freeMix:         rng.Intn(2) == 0,
+			name:                 fmt.Sprintf("rand_grp_%d", len(policies)),
+			groupWeight:          rw,
+			shortFloorCap:        capCols,
+			deferShortGroups:     rng.Intn(3) == 0,
+			fullWidthBlocksFirst: rng.Intn(2) == 0,
+			immediateTopCap:      rng.Intn(4) != 0,
+			preferMaxCount:       rng.Intn(2) == 0,
+			allowLaneSplit:       rng.Intn(5) != 0,
+			topCapPreferVol:      rng.Intn(2) == 0,
+			freeMix:              rng.Intn(2) == 0,
 		})
 	}
 	if len(policies) > budget {
@@ -568,7 +578,8 @@ func buildSkylinePolicies(
 	return policies
 }
 
-// buildSameModelSkylinePolicies 构造严格同型号垂直堆叠策略集合（SAME_MODEL 备选方案专用）。
+// buildSameModelSkylinePolicies 构造面向严格同型号垂直堆叠的专用策略集合（SAME_MODEL 备选方案专用）：
+// 优先排布 3 层满高整宽规则块，延后 2 层未封顶短柱，并结合多车道齐平与天际线拉平恢复整宽。
 func buildSameModelSkylinePolicies(
 	groups []*geometryGroup,
 	bounds effectiveBounds,
@@ -576,19 +587,112 @@ func buildSameModelSkylinePolicies(
 	baseSeed int64,
 	budget int,
 ) []skylinePolicy {
-	if len(groups) == 0 || budget <= 0 {
+	k := len(groups)
+	if k == 0 || budget <= 0 {
 		return nil
 	}
-	base := buildSkylinePolicies(groups, bounds, objective, deriveSeed(baseSeed, 7701, len(groups)), budget)
-	out := make([]skylinePolicy, 0, len(base))
-	for _, p := range base {
-		p.name = "same_" + p.name
-		p.sameModelOnly = true
-		p.freeMix = false
-		p.immediateTopCap = false
-		out = append(out, p)
+	availH := float64(maxInt(1, bounds.maxZ-bounds.minZ))
+
+	makeWeights := func(scoreFn func(g *geometryGroup) float64) []float64 {
+		scores := make([]float64, k)
+		minS, maxS := math.MaxFloat64, -math.MaxFloat64
+		for i, g := range groups {
+			s := scoreFn(g)
+			scores[i] = s
+			if s < minS {
+				minS = s
+			}
+			if s > maxS {
+				maxS = s
+			}
+		}
+		w := make([]float64, k)
+		span := maxS - minS
+		for i := range scores {
+			if span > 1e-9 {
+				w[i] = (scores[i] - minS) / span
+			} else {
+				w[i] = 0.5
+			}
+		}
+		return w
 	}
-	return out
+
+	// 满高柱优先（未封顶短柱显著降权）
+	wFullH := makeWeights(func(g *geometryGroup) float64 {
+		bonus := 0.0
+		if g.sample.Priority == model.PriorityMust {
+			bonus = 10.0
+		}
+		if g.isShort {
+			return bonus + float64(g.bestStackH)/availH*0.25
+		}
+		return bonus + 1.0 + float64(g.bestStackH)/availH
+	})
+	// 满高 + 件数密度优先
+	wFullCount := makeWeights(func(g *geometryGroup) float64 {
+		bonus := 0.0
+		if g.sample.Priority == model.PriorityMust {
+			bonus = 10.0
+		}
+		if g.isShort {
+			return bonus + 0.1
+		}
+		return bonus + 1.0 + float64(g.maxLayers)*1e6/float64(maxInt64(1, g.minFootMm2))
+	})
+	// 满高 + 单件体积/价值密度优先（箱内举升开启后 6 号 3 层=2655mm 也会成为满高高体积主力）
+	wFullVol := makeWeights(func(g *geometryGroup) float64 {
+		bonus := 0.0
+		if g.sample.Priority == model.PriorityMust {
+			bonus = 1e12
+		}
+		if objective == "VALUE" && g.sample.ValueMinor != nil {
+			return bonus + float64(*g.sample.ValueMinor)*1e9/float64(maxInt64(1, g.unitVolMm3))
+		}
+		shortFactor := 1.0
+		if g.isShort {
+			shortFactor = 0.35
+		}
+		return bonus + shortFactor*(float64(g.bestStackH)/availH*0.75+float64(g.unitVolMm3)/1e9*0.25)
+	})
+
+	policies := []skylinePolicy{
+		{name: "same_fw_fullh_vol", groupWeight: wFullVol, fullWidthBlocksFirst: true, deferShortGroups: true, allowLaneSplit: true, sameModelOnly: true},
+		{name: "same_fw_fullh_h", groupWeight: wFullH, fullWidthBlocksFirst: true, deferShortGroups: true, allowLaneSplit: true, sameModelOnly: true},
+		{name: "same_fw_fullh_cnt", groupWeight: wFullCount, fullWidthBlocksFirst: true, deferShortGroups: true, preferMaxCount: true, allowLaneSplit: true, sameModelOnly: true},
+		{name: "same_fw_nosplit_h", groupWeight: wFullH, fullWidthBlocksFirst: true, deferShortGroups: true, allowLaneSplit: false, sameModelOnly: true},
+		{name: "same_lanes_fullh_h", groupWeight: wFullH, fullWidthBlocksFirst: false, deferShortGroups: true, allowLaneSplit: true, sameModelOnly: true},
+		{name: "same_lanes_fullh_cnt", groupWeight: wFullCount, fullWidthBlocksFirst: false, deferShortGroups: true, preferMaxCount: true, allowLaneSplit: true, sameModelOnly: true},
+		{name: "same_fw_all_vol", groupWeight: wFullVol, fullWidthBlocksFirst: true, deferShortGroups: false, allowLaneSplit: true, sameModelOnly: true},
+	}
+
+	rng := rand.New(rand.NewSource(deriveSeed(baseSeed, 7701, k)))
+	for len(policies) < budget {
+		rw := make([]float64, k)
+		for i, g := range groups {
+			v := rng.Float64()
+			if g.sample.Priority == model.PriorityMust {
+				v += 5.0
+			}
+			if g.isShort {
+				v *= 0.25
+			}
+			rw[i] = v
+		}
+		policies = append(policies, skylinePolicy{
+			name:                 fmt.Sprintf("same_rand_%d", len(policies)),
+			groupWeight:          rw,
+			fullWidthBlocksFirst: rng.Intn(3) != 0,
+			deferShortGroups:     rng.Intn(4) != 0,
+			preferMaxCount:       rng.Intn(2) == 0,
+			allowLaneSplit:       rng.Intn(4) != 0,
+			sameModelOnly:        true,
+		})
+	}
+	if len(policies) > budget {
+		policies = policies[:budget]
+	}
+	return policies
 }
 
 // groupSlot 表示天际线动作中某几何组沿 Y 的一段通道配置。
@@ -748,6 +852,25 @@ func pickSkylineAction(
 	}
 	if len(opts) == 0 {
 		return nil
+	}
+	// 当策略要求延后短柱组（如 3 层满高同型号优先）且当前段存在可放的满高组时，先过滤掉未封顶短柱组
+	if pol.deferShortGroups {
+		hasNonShort := false
+		for _, op := range opts {
+			if !op.g.isShort {
+				hasNonShort = true
+				break
+			}
+		}
+		if hasNonShort {
+			filtered := make([]grpOpt, 0, len(opts))
+			for _, op := range opts {
+				if !op.g.isShort {
+					filtered = append(filtered, op)
+				}
+			}
+			opts = filtered
+		}
 	}
 
 	effHeightScore := func(g *geometryGroup, o orientCandidate, ml int, slotW int) float64 {
@@ -1319,11 +1442,185 @@ func decodeSkylineColumnSingleContainer(
 	segs := []skylineSeg{{y1: b.minY, y2: b.maxY, x: b.minX}}
 	shortUsedCols := make([]int, len(groups))
 
-	// 阶段 1：沿 2D 天际线多车道放置整宽组合 / 垂直货柱块（无断头台横向浪费）
+	// 阶段 0（可选）：先在整箱全宽平直前沿上铺放满宽单型号规则大块（宽度利用率 >= 92%），
+	// 保持箱宽不碎片化，给后续双车道/多型号混排留出最大完整矩形长度。
+	if pol.fullWidthBlocksFirst {
+		availW := b.maxY - b.minY
+		availH := b.maxZ - b.minZ
+		type fwBlock struct {
+			g      *geometryGroup
+			o      orientCandidate
+			cols   int
+			layers int
+			rows   int
+			score  float64
+		}
+		for guard := 0; guard < len(groups); guard++ {
+			curX := segs[0].x
+			availL := b.maxX - curX
+			if availL < minDim {
+				break
+			}
+			var bestFW *fwBlock
+			for _, g := range groups {
+				if g.totalRem <= 0 {
+					continue
+				}
+				if pol.deferShortGroups && g.isShort {
+					continue
+				}
+				if g.isShort && pol.shortFloorCap > 0 && shortUsedCols[g.id] >= pol.shortFloorCap {
+					continue
+				}
+				for _, o := range g.sample.Orientations {
+					if o.L > availL || o.W > availW || o.H > availH {
+						continue
+					}
+					cols := availW / o.W
+					if cols < 2 {
+						continue
+					}
+					wUtil := float64(cols*o.W) / float64(availW)
+					if wUtil < 0.92 {
+						continue
+					}
+					ml := computeSafeVerticalLayers(g.sample, o, availH, g.totalRem)
+					if ml < 1 {
+						continue
+					}
+					perRow := cols * ml
+					if g.totalRem < perRow {
+						continue
+					}
+					maxRowsByStock := g.totalRem / perRow
+					maxRowsByX := availL / o.L
+					rows := minInt(maxRowsByStock, maxRowsByX)
+					if rows < 1 {
+						continue
+					}
+					if g.isShort && pol.shortFloorCap > 0 {
+						remCap := pol.shortFloorCap - shortUsedCols[g.id]
+						if remCap < cols {
+							continue
+						}
+						rows = minInt(rows, remCap/cols)
+					}
+					if rows < 1 {
+						continue
+					}
+					gw := 0.5
+					if g.id < len(pol.groupWeight) {
+						gw = pol.groupWeight[g.id]
+					}
+					hUtil := float64(ml*o.H) / float64(availH)
+					cntDens := float64(ml) * 300000.0 / float64(maxInt64(1, int64(o.L)*int64(o.W)))
+					sc := 0.45*wUtil + 0.35*hUtil + 0.25*gw
+					if pol.preferMaxCount {
+						sc += 0.25 * math.Min(1.5, cntDens)
+					}
+					if g.sample.Priority == model.PriorityMust {
+						sc += 1.0
+					}
+					if bestFW == nil || sc > bestFW.score {
+						bestFW = &fwBlock{g: g, o: o, cols: cols, layers: ml, rows: rows, score: sc}
+					}
+				}
+			}
+			if bestFW == nil {
+				break
+			}
+			maxXEnd := curX
+			placedAny := false
+			for ix := 0; ix < bestFW.rows && bestFW.g.totalRem > 0; ix++ {
+				px := curX + ix*bestFW.o.L
+				for iy := 0; iy < bestFW.cols && bestFW.g.totalRem > 0; iy++ {
+					py := b.minY + iy*bestFW.o.W
+					var colItems []expandedItem
+					if pol.sameModelOnly {
+						colItems = bestFW.g.peekColumnSameCode(bestFW.layers)
+					} else {
+						colItems = bestFW.g.peekColumn(bestFW.layers)
+					}
+					if len(colItems) == 0 {
+						break
+					}
+					placedInCol := 0
+					for iz, it := range colItems {
+						pz := b.minZ + iz*bestFW.o.H
+						if !st.canPlaceAt(it, bestFW.o, px, py, pz) {
+							break
+						}
+						st.commitPlace(it, bestFW.o, px, py, pz)
+						placedInCol++
+					}
+					if placedInCol > 0 {
+						if pol.sameModelOnly {
+							_ = bestFW.g.takeColumnSameCode(placedInCol)
+						} else {
+							_ = bestFW.g.takeColumn(placedInCol)
+						}
+						placedAny = true
+						if bestFW.g.isShort {
+							shortUsedCols[bestFW.g.id]++
+						}
+						if px+bestFW.o.L > maxXEnd {
+							maxXEnd = px + bestFW.o.L
+						}
+					}
+				}
+			}
+			if !placedAny || maxXEnd <= curX {
+				break
+			}
+			segs = []skylineSeg{{y1: b.minY, y2: b.maxY, x: maxXEnd}}
+		}
+	}
+
+	// 阶段 1：沿 2D 天际线多车道放置整宽组合 / 垂直货柱块（无断头台横向浪费；小步差支持拉平恢复整宽）
 	for step := 0; step < 128 && len(segs) > 0; step++ {
 		if step&7 == 0 && ctx.Err() != nil {
 			return singleBoxDecodeOutput{}, false
 		}
+		// 若多车道前沿高度差很小（<= 220mm）且剩余库存中存在可铺满全宽（>=92%）的大块，主动拉平前沿以防长期窄道浪费
+		if len(segs) > 1 {
+			minSX, maxSX := segs[0].x, segs[0].x
+			for _, s := range segs[1:] {
+				if s.x < minSX {
+					minSX = s.x
+				}
+				if s.x > maxSX {
+					maxSX = s.x
+				}
+			}
+			fullW := b.maxY - b.minY
+			availH := b.maxZ - b.minZ
+			if maxSX > minSX && maxSX-minSX <= 220 && b.maxX-maxSX >= minDim {
+				hasWaitingFullWidth := false
+				for _, g := range groups {
+					if g.totalRem <= 0 || (pol.deferShortGroups && g.isShort) {
+						continue
+					}
+					for _, o := range g.sample.Orientations {
+						if o.L > b.maxX-maxSX || o.W > fullW || o.H > availH {
+							continue
+						}
+						cols := fullW / o.W
+						ml := computeSafeVerticalLayers(g.sample, o, availH, g.totalRem)
+						if cols >= 2 && float64(cols*o.W)/float64(fullW) >= 0.92 && ml >= 1 && g.totalRem >= cols*ml {
+							hasWaitingFullWidth = true
+							break
+						}
+					}
+					if hasWaitingFullWidth {
+						break
+					}
+				}
+				if hasWaitingFullWidth {
+					segs = []skylineSeg{{y1: b.minY, y2: b.maxY, x: maxSX}}
+				}
+			}
+		}
+
 		// 选择最深（X 最小）的天际线段，天然满足 E08 箱门可达性
 		bestSegIdx := 0
 		for i := 1; i < len(segs); i++ {

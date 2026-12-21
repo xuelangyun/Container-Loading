@@ -234,6 +234,7 @@ export function WorkbenchView() {
     setFieldMode,
     boxViewStates,
     saveBoxViewState,
+    ruleSet,
   } = useAppStore();
 
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -273,6 +274,15 @@ export function WorkbenchView() {
   const [budgetMode, setBudgetMode] = useState<BudgetMode>('TIME');
   const [timeBudgetSec, setTimeBudgetSec] = useState(5);
   const [maxEvaluations, setMaxEvaluations] = useState(400);
+  const [allowLiftInsideDoor, setAllowLiftInsideDoor] = useState<boolean>(
+    Boolean(ruleSet?.config?.allowLiftInsideDoor),
+  );
+
+  useEffect(() => {
+    if (ruleSet?.config) {
+      setAllowLiftInsideDoor(Boolean(ruleSet.config.allowLiftInsideDoor));
+    }
+  }, [ruleSet?.config?.allowLiftInsideDoor]);
 
   // 订单详情与消息
   const [orderDetail, setOrderDetail] = useState<{ items?: OrderItem[]; revision: number } | null>(null);
@@ -743,6 +753,7 @@ export function WorkbenchView() {
         timeBudgetSec: budgetMode === 'TIME' ? timeBudgetSec : undefined,
         maxEvaluations: budgetMode === 'EVALUATIONS' ? maxEvaluations : undefined,
         blockBuild: true,
+        allowLiftInsideDoor,
       });
       setTaskProgress({
         taskId: res.taskId,
@@ -1499,6 +1510,17 @@ export function WorkbenchView() {
               className="h-7 w-20 px-2 rounded border ind-border ind-panel tabular-nums"
             />
           )}
+          <label
+            className="flex items-center gap-1.5 cursor-pointer"
+            title="开启后单件尺寸通过箱门即可，箱内允许举升堆叠至箱体内高（如 40HQ 2698mm，支持 885mm×3层=2655mm）"
+          >
+            <input
+              type="checkbox"
+              checked={allowLiftInsideDoor}
+              onChange={(e) => setAllowLiftInsideDoor(e.target.checked)}
+            />
+            允许箱内举升（单件过门·按箱体内高堆叠）
+          </label>
           <button
             onClick={() => setShowSolveConfig(false)}
             className="ml-auto text-xs ind-text-secondary hover:text-[#1677ff] cursor-pointer"

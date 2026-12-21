@@ -190,6 +190,7 @@ type RuleConfig struct {
 	TopPolicy            string      `json:"topPolicy"` // NO_CARGO_ABOVE
 	TopMustBeRaised      bool        `json:"topMustBeRaised"`
 	StrictWeightRequired bool        `json:"strictWeightRequired"`
+	AllowLiftInsideDoor  bool        `json:"allowLiftInsideDoor"` // 允许单件过门后在箱内举升/平移，按箱体内高/内宽堆叠
 	MaxItemsPerStep      int         `json:"maxItemsPerStep"`
 	CogLimit             COGLimit    `json:"cogLimit"`
 	ClearanceMm          ClearanceMm `json:"clearanceMm"`
@@ -203,6 +204,7 @@ func DefaultRuleConfig() RuleConfig {
 		TopPolicy:            "NO_CARGO_ABOVE",
 		TopMustBeRaised:      false,
 		StrictWeightRequired: false,
+		AllowLiftInsideDoor:  false,
 		MaxItemsPerStep:      12,
 		CogLimit:             COGLimit{X: 0.10, Y: 0.05},
 		ClearanceMm:          ClearanceMm{},
@@ -493,9 +495,10 @@ type SolveParams struct {
 	BudgetMode      string `json:"budgetMode"` // TIME | EVALUATIONS
 	TimeBudgetSec   int    `json:"timeBudgetSec"`
 	MaxEvaluations  int    `json:"maxEvaluations,omitempty"`
-	Seed            string `json:"seed"`
-	BlockBuild      bool   `json:"blockBuild"`
-	MaxItemsPerStep int    `json:"maxItemsPerStep"`
+	Seed                string `json:"seed"`
+	BlockBuild          bool   `json:"blockBuild"`
+	AllowLiftInsideDoor *bool  `json:"allowLiftInsideDoor,omitempty"`
+	MaxItemsPerStep     int    `json:"maxItemsPerStep"`
 	PopulationSize  int    `json:"populationSize,omitempty"`
 	MaxGenerations  int    `json:"maxGenerations,omitempty"`
 }

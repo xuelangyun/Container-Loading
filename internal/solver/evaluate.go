@@ -66,3 +66,34 @@ func isBetterSolution(a, b fitnessMetrics, objective string, multiBox bool) bool
 	// 9. 装载步骤数越少越优
 	return a.stepCount < b.stepCount
 }
+
+// isBetterCountSolution 以“已装件数最多”为核心比较指标（用于生成件数优先备选方案 MAX_COUNT）。
+func isBetterCountSolution(a, b fitnessMetrics, multiBox bool) bool {
+	if a.valid != b.valid {
+		return a.valid
+	}
+	if a.placedMust != b.placedMust {
+		return a.placedMust > b.placedMust
+	}
+	if a.placedCount != b.placedCount {
+		return a.placedCount > b.placedCount
+	}
+	if a.totalVolMm3 != b.totalVolMm3 {
+		return a.totalVolMm3 > b.totalVolMm3
+	}
+	if multiBox {
+		if a.containerCount != b.containerCount {
+			return a.containerCount < b.containerCount
+		}
+		if a.mustBoxSum != b.mustBoxSum {
+			return a.mustBoxSum < b.mustBoxSum
+		}
+	}
+	if absFloat(a.sameModelStackRate-b.sameModelStackRate) > 1e-4 {
+		return a.sameModelStackRate > b.sameModelStackRate
+	}
+	if absFloat(a.cogOffset-b.cogOffset) > 1e-4 {
+		return a.cogOffset < b.cogOffset
+	}
+	return a.stepCount < b.stepCount
+}

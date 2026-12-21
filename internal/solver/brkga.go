@@ -183,12 +183,14 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		})
 	}
 
+	var bestCount *multiBoxCandidate
 	var bestBalanced *multiBoxCandidate
 	var bestSameModel *multiBoxCandidate
 
-	// 追踪三类备选方案桶：
-	// - bestCand (MAX_UTIL)：允许混摞，追求单箱/整单最高利用率
-	// - bestBalanced (BALANCED)：同型号垂直堆叠为主（>=80% 同型号接触率）+ 局部顶面混填
+	// 追踪四类备选方案桶（最终自动去重）：
+	// - bestCand (MAX_UTIL)：允许混摞，追求单箱/整单最高体积利用率（或最高货值）
+	// - bestCount (MAX_COUNT)：件数优先，追求单箱/整单装入最多件数
+	// - bestBalanced (BALANCED)：同型号垂直堆叠为主（>=85% 同型号接触率）+ 局部顶面混填
 	// - bestSameModel (SAME_MODEL)：严格同型号垂直堆叠（100% 同型号接触率）
 	recordCandidate := func(cand multiBoxCandidate, gen int, allowBalanced, allowSameModel bool) {
 		if !cand.metrics.valid {
@@ -199,7 +201,11 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			bestCand = &cCopy
 			emitProgress(gen, true)
 		}
-		if allowBalanced && (cand.metrics.sameModelStackRate >= 0.80 || !hasVerticalStackContact(cand.plans, req.Rules.ToleranceMm)) {
+		if bestCount == nil || isBetterCountSolution(cand.metrics, bestCount.metrics, multiBox) {
+			cCopy := cand
+			bestCount = &cCopy
+		}
+		if allowBalanced && (cand.metrics.sameModelStackRate >= 0.85 || !hasVerticalStackContact(cand.plans, req.Rules.ToleranceMm)) {
 			if bestBalanced == nil || isBetterSolution(cand.metrics, bestBalanced.metrics, params.Objective, multiBox) {
 				cCopy := cand
 				bestBalanced = &cCopy
@@ -244,9 +250,9 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 
 		// 2A-2. 多 SKU 订单同时生成「同型号堆叠优先（SAME_MODEL）」候选方案（严禁跨型号垂直混摞）
 		if multiSKU && ctx.Err() == nil {
-			sameBudget := 8
+			sameBudget := 10
 			if params.BudgetMode == "EVALUATIONS" {
-				sameBudget = minInt(4, maxInt(2, maxEvals/4))
+				sameBudget = minInt(8, maxInt(6, maxEvals/3))
 			}
 			samePolicies := buildSameModelSkylinePolicies(refGroups, bounds, params.Objective, baseSeed, sameBudget)
 			for _, pol := range samePolicies {
@@ -606,6 +612,9 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 	if multiSKU {
 		tryAppendAlt("BALANCED", "平衡推荐（同型号为主）", bestBalanced)
 		tryAppendAlt("SAME_MODEL", "同型号堆叠优先（规整好装）", bestSameModel)
+		if bestCount != nil && bestCount.metrics.placedCount > primaryAlt.TotalPlaced {
+			tryAppendAlt("MAX_COUNT", "件数优先（最多装入）", bestCount)
+		}
 	}
 
 	finalRes := buildFinalResult(req, primaryAlt.Plans, primaryAlt.Unplaced, primaryAlt.Report, stopReason, partial, genDone, evalCount, time.Since(startTime).Milliseconds())

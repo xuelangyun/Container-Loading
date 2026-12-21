@@ -97,6 +97,7 @@ type effectiveBounds struct {
 	minZ, maxZ int
 	doorMinY   int
 	doorMaxY   int
+	doorMaxW   int
 	doorMaxZ   int
 }
 
@@ -114,16 +115,18 @@ func computeEffectiveBounds(c model.ContainerType, r model.RuleConfig) effective
 		doorMaxY = c.WidthMm
 	}
 	minY := r.ClearanceMm.Left
-	if doorMinY > minY {
-		minY = doorMinY
-	}
 	maxY := c.WidthMm - r.ClearanceMm.Right
-	if doorMaxY < maxY {
-		maxY = doorMaxY
-	}
 	maxZ := c.HeightMm - r.ClearanceMm.Top
-	if effDoorH < maxZ {
-		maxZ = effDoorH
+	if !r.AllowLiftInsideDoor {
+		if doorMinY > minY {
+			minY = doorMinY
+		}
+		if doorMaxY < maxY {
+			maxY = doorMaxY
+		}
+		if effDoorH < maxZ {
+			maxZ = effDoorH
+		}
 	}
 	return effectiveBounds{
 		minX:     r.ClearanceMm.Rear,
@@ -134,6 +137,7 @@ func computeEffectiveBounds(c model.ContainerType, r model.RuleConfig) effective
 		maxZ:     maxZ,
 		doorMinY: doorMinY,
 		doorMaxY: doorMaxY,
+		doorMaxW: effDoorW,
 		doorMaxZ: effDoorH,
 	}
 }
@@ -207,6 +211,9 @@ func preprocessItems(c model.ContainerType, r model.RuleConfig, items []model.Or
 				continue
 			}
 			if l > availL || w > availW || h > availH {
+				continue
+			}
+			if (c.LoadingMode == "" || c.LoadingMode == "DOOR") && (w > b.doorMaxW || h > b.doorMaxZ) {
 				continue
 			}
 			dimKey := [3]int{l, w, h}

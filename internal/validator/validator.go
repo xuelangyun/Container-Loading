@@ -357,11 +357,18 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 		effDoorH := container.DoorHeightMm - rules.ClearanceMm.Door
 		for i := range ps {
 			p := ps[i]
-			if 2*p.Y < container.WidthMm-effDoorW ||
-				2*(p.Y+p.W) > container.WidthMm+effDoorW ||
-				p.Z < 0 ||
-				p.Z+p.H > effDoorH {
-				addErr("E09", []string{p.ID}, fmt.Sprintf("货物 %s 无法通过集装箱门口开口(%d×%dmm)", p.ID, effDoorW, effDoorH), nil)
+			if rules.AllowLiftInsideDoor {
+				// 允许箱内举升（单件过门）：单件横截面需能通过有效门口，最终堆叠位置受 E01 箱体内高/内宽约束
+				if p.W > effDoorW || p.H > effDoorH || p.Z < 0 {
+					addErr("E09", []string{p.ID}, fmt.Sprintf("货物 %s 单件尺寸(%d×%dmm)无法通过集装箱门口开口(%d×%dmm)", p.ID, p.W, p.H, effDoorW, effDoorH), nil)
+				}
+			} else {
+				if 2*p.Y < container.WidthMm-effDoorW ||
+					2*(p.Y+p.W) > container.WidthMm+effDoorW ||
+					p.Z < 0 ||
+					p.Z+p.H > effDoorH {
+					addErr("E09", []string{p.ID}, fmt.Sprintf("货物 %s 无法通过集装箱门口开口(%d×%dmm)", p.ID, effDoorW, effDoorH), nil)
+				}
 			}
 		}
 	}

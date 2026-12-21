@@ -113,6 +113,11 @@ func (st *decodeState) canPlaceAt(it expandedItem, cand orientCandidate, x, y, z
 		st.lastReject = model.ReasonNoSpace
 		return false
 	}
+	if (st.container.LoadingMode == "" || st.container.LoadingMode == "DOOR") &&
+		(cand.W > st.bounds.doorMaxW || cand.H > st.bounds.doorMaxZ) {
+		st.lastReject = model.ReasonNoSpace
+		return false
+	}
 	// E11: 总载重硬约束
 	if st.maxWeightG > 0 && it.WeightG != nil && st.totalWeightG+*it.WeightG > st.maxWeightG {
 		st.lastReject = model.ReasonOverweight

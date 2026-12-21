@@ -203,6 +203,14 @@ export function MasterDataView() {
               <input type="checkbox" checked={rulesForm.topMustBeRaised} onChange={(e) => setRulesForm({ ...rulesForm, topMustBeRaised: e.target.checked })} />
               TOP 禁止置于地面
             </label>
+            <label className="flex items-center gap-2" title="开启后单件横截面过门即可，箱内可举升堆叠至箱体内高（如 40HQ 2698mm）">
+              <input
+                type="checkbox"
+                checked={Boolean(rulesForm.allowLiftInsideDoor)}
+                onChange={(e) => setRulesForm({ ...rulesForm, allowLiftInsideDoor: e.target.checked })}
+              />
+              允许箱内举升（单件过门，按箱体内高/内宽堆叠）
+            </label>
           </div>
         </section>
       )}

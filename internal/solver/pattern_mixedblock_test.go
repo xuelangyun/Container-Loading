@@ -317,4 +317,80 @@ func TestReal001HybridWidthPatternSolveQuality(t *testing.T) {
 	if maxUtilRate+1e-6 < sameModelUtil {
 		t.Fatalf("expected MAX_UTIL (%.2f%%) >= SAME_MODEL (%.2f%%)", maxUtilRate*100, sameModelUtil*100)
 	}
+
+	// 实测对比 2：开启允许箱内举升（AllowLiftInsideDoor=true，单件过门、箱内按 2698mm 内高堆叠，允许 6 号 885×3=2655mm）
+	liftRules := model.DefaultRuleConfig()
+	liftRules.AllowLiftInsideDoor = true
+	resLift, err := Solve(context.Background(), SolveRequest{
+		Container: c,
+		Rules:     liftRules,
+		Items:     ord.Items,
+		Params: model.SolveParams{
+			Mode: "SINGLE", Objective: "VOLUME", MaxContainers: 1,
+			BudgetMode: "EVALUATIONS", MaxEvaluations: 28, Seed: "20261220",
+			BlockBuild: true, MaxItemsPerStep: 12,
+		},
+	})
+	if err != nil {
+		t.Fatalf("REAL-001 lift-inside solve failed: %v", err)
+	}
+	if !resLift.Report.Valid {
+		t.Fatalf("REAL-001 lift-inside solve invalid: %+v", resLift.Report.Issues)
+	}
+	if resLift.TotalPlaced+resLift.TotalUnplaced != 182 {
+		t.Fatalf("lift-inside quantity conservation violated: placed=%d unplaced=%d", resLift.TotalPlaced, resLift.TotalUnplaced)
+	}
+	t.Logf("REAL-001 lift-inside (2698mm) result: placed=%d/182, util=%.2f%%, steps=%d, stop=%s, alts=%d",
+		resLift.TotalPlaced, resLift.TotalUtil*100, resLift.Plans[0].Summary.StepCount, resLift.StopReason, len(resLift.Alternatives))
+	for _, alt := range resLift.Alternatives {
+		if !alt.Report.Valid {
+			t.Fatalf("lift-inside alternative %s invalid: %+v", alt.StrategyCode, alt.Report.Issues)
+		}
+		if alt.TotalPlaced+alt.TotalUnplaced != 182 {
+			t.Fatalf("lift-inside alternative %s quantity conservation violated", alt.StrategyCode)
+		}
+		// 检查是否有货物实际利用了箱内举升高度 (> 2585mm 且 <= 2698mm)
+		maxTopZ := 0
+		for _, p := range alt.Plans[0].Placements {
+			if p.Z+p.H > maxTopZ {
+				maxTopZ = p.Z + p.H
+			}
+		}
+		t.Logf("  LIFT ALT [%s] %s: util=%.2f%%, placed=%d/182, sameModelStack=%.1f%%, steps=%d, maxTopZ=%dmm",
+			alt.StrategyCode, alt.StrategyLabel, alt.TotalUtil*100, alt.TotalPlaced, alt.SameModelStackRate*100, alt.Plans[0].Summary.StepCount, maxTopZ)
+	}
+}
+
+func TestAllowLiftInsideDoorValidation(t *testing.T) {
+	c := make40HQ()
+	// 3 层 6 号货物：885×3 = 2655mm（超过门高 2585mm，但单件 885 <= 2585 且总高 2655 <= 2698）
+	threeLayer6 := []model.Placement{
+		{ID: "SKU6-01", ItemCode: "SKU6", ItemNo: 1, X: 0, Y: 0, Z: 0, L: 1260, W: 710, H: 885, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 1, Step: 1},
+		{ID: "SKU6-02", ItemCode: "SKU6", ItemNo: 2, X: 0, Y: 0, Z: 885, L: 1260, W: 710, H: 885, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 2, Step: 1},
+		{ID: "SKU6-03", ItemCode: "SKU6", ItemNo: 3, X: 0, Y: 0, Z: 1770, L: 1260, W: 710, H: 885, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 3, Step: 1},
+	}
+
+	// 1. 默认关闭箱内举升：必须报 E09
+	strictRules := model.DefaultRuleConfig()
+	repStrict := validator.ValidatePlan(c, strictRules, threeLayer6, nil)
+	if repStrict.Valid {
+		t.Fatalf("expected E09 failure when AllowLiftInsideDoor=false")
+	}
+
+	// 2. 开启允许箱内举升：3 层 6 号合法通过（单件 710<=2340, 885<=2585, 总高 2655<=2698）
+	liftRules := model.DefaultRuleConfig()
+	liftRules.AllowLiftInsideDoor = true
+	repLift := validator.ValidatePlan(c, liftRules, threeLayer6, nil)
+	if !repLift.Valid {
+		t.Fatalf("expected 3-layer 885mm valid when AllowLiftInsideDoor=true, got issues: %+v", repLift.Issues)
+	}
+
+	// 3. 即使开启箱内举升，单件本身高于门高（2600 > 2585）仍必须报 E09
+	tallSingle := []model.Placement{
+		{ID: "TALL-01", ItemCode: "TALL", ItemNo: 1, X: 0, Y: 0, Z: 0, L: 1000, W: 1000, H: 2600, Orient: model.OrientXYZ, LevelTag: model.LevelAny, Priority: model.PriorityNormal, Seq: 1, Step: 1},
+	}
+	repTall := validator.ValidatePlan(c, liftRules, tallSingle, nil)
+	if repTall.Valid {
+		t.Fatalf("expected E09 failure when single item H=2600 > DoorHeight=2585 even with AllowLiftInsideDoor=true")
+	}
 }

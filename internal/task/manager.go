@@ -154,6 +154,9 @@ func (m *Manager) Submit(order *model.Order, container *model.ContainerType, rul
 			params.MaxItemsPerStep = 12
 		}
 	}
+	if params.AllowLiftInsideDoor != nil {
+		rules.AllowLiftInsideDoor = *params.AllowLiftInsideDoor
+	}
 
 	snapshot := model.InputSnapshot{
 		OrderID:       order.ID,

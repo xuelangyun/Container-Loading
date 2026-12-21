@@ -40,11 +40,11 @@ func (s *PackingService) PrecheckOrder(orderID int64) (*model.PrecheckResult, er
 	effDoorH := container.DoorHeightMm - rules.ClearanceMm.Door
 	availL := container.LengthMm - rules.ClearanceMm.Rear
 	availW := container.WidthMm - rules.ClearanceMm.Left - rules.ClearanceMm.Right
-	if effDoorW < availW {
+	if !rules.AllowLiftInsideDoor && effDoorW < availW {
 		availW = effDoorW
 	}
 	availH := container.HeightMm - rules.ClearanceMm.Top
-	if effDoorH < availH {
+	if !rules.AllowLiftInsideDoor && effDoorH < availH {
 		availH = effDoorH
 	}
 	maxWG := container.EffectiveMaxWeightG()
@@ -90,7 +90,7 @@ func (s *PackingService) PrecheckOrder(orderID int64) (*model.PrecheckResult, er
 		fitAny := false
 		for _, o := range it.Orientations {
 			l, w, h, ok := model.ApplyOrient(it.LengthMm, it.WidthMm, it.HeightMm, o)
-			if ok && l <= availL && w <= availW && h <= availH {
+			if ok && l <= availL && w <= availW && h <= availH && w <= effDoorW && h <= effDoorH {
 				fitAny = true
 				break
 			}

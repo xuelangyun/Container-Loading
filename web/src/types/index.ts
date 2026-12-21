@@ -63,6 +63,7 @@ export interface RuleConfig {
   topPolicy: string;
   topMustBeRaised: boolean;
   strictWeightRequired: boolean;
+  allowLiftInsideDoor?: boolean;
   maxItemsPerStep: number;
   cogLimit: { x: number; y: number };
   clearanceMm: { rear: number; left: number; right: number; top: number; door: number };
@@ -341,6 +342,7 @@ export interface SolveParams {
   maxEvaluations?: number;
   seed?: string;
   blockBuild?: boolean;
+  allowLiftInsideDoor?: boolean;
   maxItemsPerStep?: number;
   populationSize?: number;
   maxGenerations?: number;

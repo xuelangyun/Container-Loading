@@ -35,4 +35,30 @@ describe('Shared Validator Vectors (Go & TS Parity v2.0)', () => {
       }
     });
   }
+
+  it('allowLiftInsideDoor allows single-item door pass & interior height stacking up to 2698mm', () => {
+    const c40hq: ContainerType = {
+      id: 3,
+      name: '40HQ',
+      lengthMm: 12032,
+      widthMm: 2352,
+      heightMm: 2698,
+      doorWidthMm: 2340,
+      doorHeightMm: 2585,
+      maxWeightKg: 26000,
+      loadingMode: 'DOOR',
+      builtin: true,
+    };
+    const ps: Placement[] = [
+      { id: 'S6-01', itemCode: 'S6', itemNo: 1, x: 0, y: 0, z: 0, l: 1260, w: 710, h: 885, orient: 'xyz', weightKg: null, maxLoadKg: null, levelTag: 'ANY', priority: 'NORMAL', seq: 1, step: 1 },
+      { id: 'S6-02', itemCode: 'S6', itemNo: 2, x: 0, y: 0, z: 885, l: 1260, w: 710, h: 885, orient: 'xyz', weightKg: null, maxLoadKg: null, levelTag: 'ANY', priority: 'NORMAL', seq: 2, step: 1 },
+      { id: 'S6-03', itemCode: 'S6', itemNo: 3, x: 0, y: 0, z: 1770, l: 1260, w: 710, h: 885, orient: 'xyz', weightKg: null, maxLoadKg: null, levelTag: 'ANY', priority: 'NORMAL', seq: 3, step: 1 },
+    ];
+    const strictRep = validatePlanTS(c40hq, { allowLiftInsideDoor: false }, ps, []);
+    expect(strictRep.valid).toBe(false);
+    expect(strictRep.issues.some((i) => i.code === 'E09')).toBe(true);
+
+    const liftRep = validatePlanTS(c40hq, { allowLiftInsideDoor: true }, ps, []);
+    expect(liftRep.valid).toBe(true);
+  });
 });
