@@ -455,6 +455,47 @@ func (s *Store) seedDefaults() error {
 				return err
 			}
 		}
+
+		// 6. 幂等补写实际装箱测试订单 REAL-002（40HQ · 5条编码/3种几何规格/合计205件，含4层堆叠）
+		const real002FlagKey = "seed_order_real002_v1"
+		const real002Name = "测试订单08-发电机实际装箱案例（40HQ·REAL-002）"
+		var flagCnt2 int
+		if err := s.Writer.QueryRow(`SELECT COUNT(*) FROM app_settings WHERE key = ?`, real002FlagKey).Scan(&flagCnt2); err != nil {
+			return err
+		}
+		if flagCnt2 == 0 {
+			var existCnt2 int
+			if err := s.Writer.QueryRow(`SELECT COUNT(*) FROM orders WHERE name = ?`, real002Name).Scan(&existCnt2); err != nil {
+				return err
+			}
+			if existCnt2 == 0 {
+				horizontalOnly := []model.Orientation{model.OrientXYZ, model.OrientYXZ}
+				_, err := s.CreateOrder(model.Order{
+					Name:            real002Name,
+					ContainerTypeID: c40hq,
+					Mode:            "SINGLE",
+					Objective:       "VOLUME",
+					MaxContainers:   1,
+					Remark:          "来源：实际装箱平面图 REAL-002（5条产品编码/3种几何规格/合计205件，重量未知，仅水平0°/90°旋转）",
+					Items: []model.OrderItem{
+						{Code: "KDE7000EW", Name: "KDE7000EW", LengthMm: 760, WidthMm: 505, HeightMm: 710, Quantity: 100, WeightG: nil, MaxLoadG: nil, ValueMinor: nil, LevelTag: model.LevelAny, Orientations: horizontalOnly, Priority: model.PriorityNormal, GroupCode: "3", UnloadSeq: 0},
+						{Code: "KDE7000E", Name: "KDE7000E", LengthMm: 760, WidthMm: 505, HeightMm: 710, Quantity: 15, WeightG: nil, MaxLoadG: nil, ValueMinor: nil, LevelTag: model.LevelAny, Orientations: horizontalOnly, Priority: model.PriorityNormal, GroupCode: "3", UnloadSeq: 0},
+						{Code: "KDE7000E3", Name: "KDE7000E3", LengthMm: 760, WidthMm: 505, HeightMm: 710, Quantity: 5, WeightG: nil, MaxLoadG: nil, ValueMinor: nil, LevelTag: model.LevelAny, Orientations: horizontalOnly, Priority: model.PriorityNormal, GroupCode: "3", UnloadSeq: 0},
+						{Code: "KDE7000T", Name: "KDE7000T", LengthMm: 960, WidthMm: 565, HeightMm: 770, Quantity: 50, WeightG: nil, MaxLoadG: nil, ValueMinor: nil, LevelTag: model.LevelAny, Orientations: horizontalOnly, Priority: model.PriorityNormal, GroupCode: "9", UnloadSeq: 0},
+						{Code: "KDP40E", Name: "KDP40E", LengthMm: 675, WidthMm: 505, HeightMm: 630, Quantity: 35, WeightG: nil, MaxLoadG: nil, ValueMinor: nil, LevelTag: model.LevelAny, Orientations: horizontalOnly, Priority: model.PriorityNormal, GroupCode: "1", UnloadSeq: 0},
+					},
+				})
+				if err != nil {
+					return fmt.Errorf("seed order %s: %w", real002Name, err)
+				}
+			}
+			if _, err := s.Writer.Exec(
+				`INSERT OR IGNORE INTO app_settings(key, value_json, updated_at) VALUES(?, 'true', ?)`,
+				real002FlagKey, now,
+			); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

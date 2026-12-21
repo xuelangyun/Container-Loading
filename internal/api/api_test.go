@@ -61,8 +61,8 @@ func TestAPIEndToEndWorkflow(t *testing.T) {
 	var orders []model.Order
 	_ = json.NewDecoder(resp.Body).Decode(&orders)
 	resp.Body.Close()
-	if len(orders) != 7 {
-		t.Fatalf("expected 7 seeded orders, got %d", len(orders))
+	if len(orders) != 8 {
+		t.Fatalf("expected 8 seeded orders, got %d", len(orders))
 	}
 	orderID := orders[0].ID
 

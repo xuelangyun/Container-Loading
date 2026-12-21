@@ -631,8 +631,8 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 	}
 
 	if multiSKU {
-		tryAppendAlt("BALANCED", "平衡推荐（同型号为主）", bestBalanced)
 		tryAppendAlt("SAME_MODEL", "同型号堆叠优先（规整好装）", bestSameModel)
+		tryAppendAlt("BALANCED", "平衡推荐（同型号为主）", bestBalanced)
 		if bestCount != nil && bestCount.metrics.placedCount > primaryAlt.TotalPlaced {
 			tryAppendAlt("MAX_COUNT", "件数优先（最多装入）", bestCount)
 		}

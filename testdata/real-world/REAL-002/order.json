@@ -1,0 +1,79 @@
+{
+  "caseId": "REAL-002",
+  "name": "发电机实际装箱案例（40HQ 205件）",
+  "mode": "SINGLE",
+  "objective": "VOLUME",
+  "maxContainers": 1,
+  "items": [
+    {
+      "code": "KDE7000EW",
+      "name": "KDE7000EW",
+      "lengthMm": 760,
+      "widthMm": 505,
+      "heightMm": 710,
+      "quantity": 100,
+      "weightKg": null,
+      "maxLoadKg": null,
+      "levelTag": "ANY",
+      "orientations": ["xyz", "yxz"],
+      "priority": "NORMAL",
+      "groupCode": "3"
+    },
+    {
+      "code": "KDE7000E",
+      "name": "KDE7000E",
+      "lengthMm": 760,
+      "widthMm": 505,
+      "heightMm": 710,
+      "quantity": 15,
+      "weightKg": null,
+      "maxLoadKg": null,
+      "levelTag": "ANY",
+      "orientations": ["xyz", "yxz"],
+      "priority": "NORMAL",
+      "groupCode": "3"
+    },
+    {
+      "code": "KDE7000E3",
+      "name": "KDE7000E3",
+      "lengthMm": 760,
+      "widthMm": 505,
+      "heightMm": 710,
+      "quantity": 5,
+      "weightKg": null,
+      "maxLoadKg": null,
+      "levelTag": "ANY",
+      "orientations": ["xyz", "yxz"],
+      "priority": "NORMAL",
+      "groupCode": "3"
+    },
+    {
+      "code": "KDE7000T",
+      "name": "KDE7000T",
+      "lengthMm": 960,
+      "widthMm": 565,
+      "heightMm": 770,
+      "quantity": 50,
+      "weightKg": null,
+      "maxLoadKg": null,
+      "levelTag": "ANY",
+      "orientations": ["xyz", "yxz"],
+      "priority": "NORMAL",
+      "groupCode": "9"
+    },
+    {
+      "code": "KDP40E",
+      "name": "KDP40E",
+      "lengthMm": 675,
+      "widthMm": 505,
+      "heightMm": 630,
+      "quantity": 35,
+      "weightKg": null,
+      "maxLoadKg": null,
+      "levelTag": "ANY",
+      "orientations": ["xyz", "yxz"],
+      "priority": "NORMAL",
+      "groupCode": "1"
+    }
+  ]
+}

@@ -41,10 +41,11 @@ type reservedFullWidthBlock struct {
 type dualLanePolicy struct {
 	name             string
 	reserveFWBlocks  bool // 将满宽规则块预留至箱门端（先排深处双车道，再排门口整宽块）
+	trimFWGroupID    int  // >=0 时仅对该指定满宽组少预留 1 排，将其尾数+1排释放给双车道配对（-1=不缩减）
 	preferCount      bool // 优先高件数密度与齐套完成
 	sameModelOnly    bool // 严格 100% 同型号垂直堆叠
 	enableTopSwap    bool // 允许在顶层做通用“以小换大”局部替换（如 2 换 4）
-	leftTargetMaxW   int  // 左车道宽度引导上限（0 表示自动按容器宽 46% 估算）
+	leftTargetMaxW   int  // 左车道宽度引导上限（0 表示自动按容器宽 45% 估算）
 	leftOrderMode    int  // 0: 适中宽度+多柱优先, 1: 窄宽+高件数密度优先, 2: 总量降序优先
 	rightPreferExact bool // 右车道优先宽利用率最高组合（含 2 槽位互补如 620+760）
 }
@@ -52,14 +53,45 @@ type dualLanePolicy struct {
 // buildDualLanePolicies 基于箱体有效宽与几何组分布动态生成一组通用双车道策略（零案例硬编码）。
 func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []dualLanePolicy {
 	availW := bounds.maxY - bounds.minY
-	if availW <= 0 || len(groups) == 0 {
+	availH := bounds.maxZ - bounds.minZ
+	if availW <= 0 || availH <= 0 || len(groups) == 0 {
 		return nil
 	}
 
-	// 从当前订单几何组自然提取合理的左车道目标宽分界（控制在箱宽的 36% ~ 50%）
-	minLeft := int(float64(availW) * 0.36)
+	// 检测所有带未整除尾数的满宽规则块候选组（宽度利用率 >= 92% 且排数 >= 2 且库存不能被单排整除）
+	partialFWGroupIDs := make([]int, 0, 3)
+	for _, g := range groups {
+		if g.totalRem <= 0 {
+			continue
+		}
+		matched := false
+		for _, o := range g.sample.Orientations {
+			if o.W <= 0 || o.L <= 0 || o.H <= 0 || o.W > availW || o.H > availH {
+				continue
+			}
+			cols := availW / o.W
+			if cols < 2 || float64(cols*o.W)/float64(availW) < 0.92 {
+				continue
+			}
+			ml := computeSafeVerticalLayers(g.sample, o, availH, g.totalRem)
+			if ml < 2 {
+				continue
+			}
+			perRow := cols * ml
+			if g.totalRem/perRow >= 2 && g.totalRem%perRow != 0 {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			partialFWGroupIDs = append(partialFWGroupIDs, g.id)
+		}
+	}
+
+	// 从当前订单几何组自然提取合理的左车道目标宽分界（控制在箱宽的 30% ~ 50%）
+	minLeft := int(float64(availW) * 0.30)
 	maxLeft := int(float64(availW) * 0.50)
-	candWidths := make([]int, 0, 6)
+	candWidths := make([]int, 0, 8)
 	addW := func(w int) {
 		if w < minLeft || w > maxLeft {
 			return
@@ -81,16 +113,17 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 		candWidths = append(candWidths, int(float64(availW)*0.45))
 	}
 	sort.Ints(candWidths)
-	if len(candWidths) > 3 {
-		candWidths = candWidths[:3]
+	if len(candWidths) > 4 {
+		candWidths = candWidths[:4]
 	}
 
-	policies := make([]dualLanePolicy, 0, 12)
+	policies := make([]dualLanePolicy, 0, 24)
 	for _, lw := range candWidths {
 		policies = append(policies,
 			dualLanePolicy{
 				name:             "dual_cnt_swap",
 				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
 				preferCount:      true,
 				enableTopSwap:    true,
 				leftTargetMaxW:   lw,
@@ -100,6 +133,7 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 			dualLanePolicy{
 				name:             "dual_cnt_narrow_swap",
 				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
 				preferCount:      true,
 				enableTopSwap:    true,
 				leftTargetMaxW:   lw,
@@ -109,6 +143,7 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 			dualLanePolicy{
 				name:             "dual_vol_swap",
 				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
 				preferCount:      false,
 				enableTopSwap:    true,
 				leftTargetMaxW:   lw,
@@ -118,6 +153,7 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 			dualLanePolicy{
 				name:             "dual_same_model",
 				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
 				preferCount:      true,
 				sameModelOnly:    true,
 				enableTopSwap:    false,
@@ -126,6 +162,45 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 				rightPreferExact: true,
 			},
 		)
+	}
+
+	// 针对每个带尾数的满宽块组，单独尝试“仅缩减该组 1 排”并以其自身朝向宽为左道目标宽的配对变体
+	for _, gid := range partialFWGroupIDs {
+		g := groups[gid]
+		trimWidths := make([]int, 0, 2)
+		for _, o := range g.sample.Orientations {
+			if o.W >= minLeft && o.W <= maxLeft {
+				trimWidths = append(trimWidths, o.W)
+			}
+		}
+		if len(trimWidths) == 0 && len(candWidths) > 0 {
+			trimWidths = append(trimWidths, candWidths[0])
+		}
+		for _, lw := range trimWidths {
+			policies = append(policies,
+				dualLanePolicy{
+					name:             "dual_cnt_trim_one",
+					reserveFWBlocks:  true,
+					trimFWGroupID:    gid,
+					preferCount:      true,
+					enableTopSwap:    true,
+					leftTargetMaxW:   lw,
+					leftOrderMode:    0,
+					rightPreferExact: true,
+				},
+				dualLanePolicy{
+					name:             "dual_same_trim_one",
+					reserveFWBlocks:  true,
+					trimFWGroupID:    gid,
+					preferCount:      true,
+					sameModelOnly:    true,
+					enableTopSwap:    false,
+					leftTargetMaxW:   lw,
+					leftOrderMode:    0,
+					rightPreferExact: true,
+				},
+			)
+		}
 	}
 	return policies
 }
@@ -161,8 +236,16 @@ func decodeDualLaneSingleContainer(
 
 	// 1. 识别并预留整宽单型号规则大块（宽度利用率 >= 92%、满安全层、库存足够铺满至少 1 整排）
 	reservedBlocks := make([]reservedFullWidthBlock, 0, 4)
-	reservedGroupSet := make(map[int]bool)
+	reservedQty := make(map[int]int)
 	reservedDepth := 0
+
+	availForDual := func(g *geometryGroup) int {
+		rem := g.totalRem - reservedQty[g.id]
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
 
 	if pol.reserveFWBlocks {
 		type fwCand struct {
@@ -206,6 +289,10 @@ func decodeDualLaneSingleContainer(
 				if coverage < 0.75 {
 					continue
 				}
+				// 当指定仅对该满宽组缩减 1 排时，将其尾数+1排释放给双车道区与他组并排齐平
+				if pol.trimFWGroupID == g.id && rows >= 2 && g.totalRem%perRow != 0 {
+					rows--
+				}
 				cntDens := float64(ml) * 300000.0 / float64(maxInt64(1, int64(o.L)*int64(o.W)))
 				hUtil := float64(ml*o.H) / float64(availH)
 				sc := wUtil*0.45 + hUtil*0.30 + coverage*0.25
@@ -241,7 +328,7 @@ func decodeDualLaneSingleContainer(
 				rows:    fc.rows,
 				depthMm: fc.depth,
 			})
-			reservedGroupSet[fc.g.id] = true
+			reservedQty[fc.g.id] += fc.rows * fc.cols * fc.layers
 			reservedDepth += fc.depth
 		}
 	}
@@ -276,7 +363,8 @@ func decodeDualLaneSingleContainer(
 		var bestL *leftCand
 
 		for _, g := range groups {
-			if g.totalRem <= 0 || reservedGroupSet[g.id] {
+			remStock := availForDual(g)
+			if remStock <= 0 {
 				continue
 			}
 			if pol.sameModelOnly && g.isShort {
@@ -286,12 +374,12 @@ func decodeDualLaneSingleContainer(
 				if o.L > remL || o.W > leftHardMaxW || o.H > availH {
 					continue
 				}
-				ml := computeSafeVerticalLayers(g.sample, o, availH, g.totalRem)
+				ml := computeSafeVerticalLayers(g.sample, o, availH, remStock)
 				if ml < 1 {
 					continue
 				}
 				// 枚举 1 列或 2 列（如 1 列 920mm 或 2 列 510mm=1020mm）
-				maxCols := minInt(leftHardMaxW/o.W, maxInt(1, g.totalRem/ml))
+				maxCols := minInt(leftHardMaxW/o.W, maxInt(1, (remStock+ml-1)/ml))
 				for cols := 1; cols <= maxCols && cols <= 2; cols++ {
 					usedW := cols * o.W
 					// 检查右车道剩余宽度是否足够放其他待装件（互补性检查）
@@ -308,13 +396,14 @@ func decodeDualLaneSingleContainer(
 						continue
 					}
 					perRow := cols * ml
-					maxRowsByStock := g.totalRem / perRow
+					fullRows := remStock / perRow
+					tail := remStock % perRow
+					maxRowsByStock := fullRows
+					if (ml >= 2 && tail >= cols*(ml-1)) || (fullRows == 0 && tail >= cols) {
+						maxRowsByStock++
+					}
 					if maxRowsByStock < 1 {
-						// 允许最后一根未满层柱（仅当该组已装或库存足够满列）
-						if g.totalRem < cols {
-							continue
-						}
-						maxRowsByStock = 1
+						continue
 					}
 					rows := minInt(maxRowsByX, maxRowsByStock)
 					// 关键通用权衡：若该型号存货非常多（如 44 件 = 14+ 根柱），
@@ -336,15 +425,19 @@ func decodeDualLaneSingleContainer(
 						if cntDens > 1.5 {
 							cntDens = 1.5
 						}
-						// 对宽于 target 的选项（如 1020 vs 920）在靠近末端时加分，优先把窄的放前面、稍宽的放后面与右道窄块对齐
+						// 对宽于 target 的选项（如 1020 vs 920）在靠近末端时加分，优先匹配当前策略指定的目标宽度 lw
 						orderBonus := 0.0
 						if pol.leftOrderMode == 0 {
-							// 优先大批量单列适中宽度（如 1 号 920mm），次选双列齐平（如 7 号 510×2=1020mm）
-							if usedW <= leftTargetW+20 {
-								orderBonus += 0.22
+							if absInt(usedW-leftTargetW) <= 25 {
+								orderBonus += 0.34
+							} else if usedW <= leftTargetW+20 {
+								orderBonus += 0.14
 							}
 							if rv >= 3 {
 								orderBonus += 0.14
+							}
+							if pol.trimFWGroupID == g.id {
+								orderBonus += 0.25
 							}
 						} else if pol.leftOrderMode == 1 {
 							orderBonus += 0.20 * cntDens
@@ -356,9 +449,9 @@ func decodeDualLaneSingleContainer(
 						if dualMaxX-endX <= 300 {
 							flushBonus = 0.22
 						}
-						// 如果整批正好清完该组全部剩余库存，给予齐套奖励
+						// 如果整批正好清完该组全部双车道可用库存，给予齐套奖励
 						clearBonus := 0.0
-						if rv*perRow >= g.totalRem {
+						if rv*perRow >= remStock {
 							clearBonus = 0.16
 						}
 						// 若短柱未封顶，在左车道适度降权，把短柱留给右车道形成平整大顶面
@@ -393,14 +486,14 @@ func decodeDualLaneSingleContainer(
 			break
 		}
 
-		// 实际提交左车道该段（紧贴 b.minY）
+		// 实际提交左车道该段（紧贴 b.minY，不侵占门端预留库存）
 		segStartX := leftCurX
 		segMaxX := leftCurX
-		for ix := 0; ix < bestL.rows && bestL.g.totalRem > 0; ix++ {
+		for ix := 0; ix < bestL.rows && availForDual(bestL.g) > 0; ix++ {
 			px := segStartX + ix*bestL.o.L
-			for iy := 0; iy < bestL.cols && bestL.g.totalRem > 0; iy++ {
+			for iy := 0; iy < bestL.cols && availForDual(bestL.g) > 0; iy++ {
 				py := b.minY + iy*bestL.o.W
-				needL := minInt(bestL.layers, bestL.g.totalRem)
+				needL := minInt(bestL.layers, availForDual(bestL.g))
 				var colItems []expandedItem
 				if pol.sameModelOnly {
 					colItems = bestL.g.peekColumnSameCode(needL)
@@ -468,16 +561,17 @@ func decodeDualLaneSingleContainer(
 			}
 		}
 
-		// 3A. 单几何组右车道段（例如 2 列竖放 1 号 = 1320mm，或 1 列横放 6 号 = 1260mm）
+		// 3A. 单几何组右车道段（例如 2 列竖放 1 号 = 1320mm，或 3 列竖放 1 号 = 1515mm，或 1 列横放 6 号 = 1260mm）
 		for _, g := range groups {
-			if g.totalRem <= 0 || reservedGroupSet[g.id] {
+			remStock := availForDual(g)
+			if remStock <= 0 {
 				continue
 			}
 			for _, o := range g.sample.Orientations {
 				if o.L > remL || o.H > availH {
 					continue
 				}
-				ml := computeSafeVerticalLayers(g.sample, o, availH, g.totalRem)
+				ml := computeSafeVerticalLayers(g.sample, o, availH, remStock)
 				if ml < 1 {
 					continue
 				}
@@ -487,7 +581,7 @@ func decodeDualLaneSingleContainer(
 				if o.W > availRW1 {
 					continue
 				}
-				maxCols := minInt(availRW1/o.W, maxInt(1, g.totalRem/ml))
+				maxCols := minInt(availRW1/o.W, maxInt(1, (remStock+ml-1)/ml))
 				for cols := maxCols; cols >= 1; cols-- {
 					usedW := cols * o.W
 					// 计算在保持贴右壁不与左车道冲突前提下的最大排数
@@ -504,12 +598,14 @@ func decodeDualLaneSingleContainer(
 						continue
 					}
 					perRow := cols * ml
-					maxRowsByStock := g.totalRem / perRow
+					fullRows := remStock / perRow
+					tail := remStock % perRow
+					maxRowsByStock := fullRows
+					if (ml >= 2 && tail >= cols*(ml-1)) || (fullRows == 0 && tail >= cols) {
+						maxRowsByStock++
+					}
 					if maxRowsByStock < 1 {
-						if g.totalRem < cols {
-							continue
-						}
-						maxRowsByStock = 1
+						continue
 					}
 					rows := minInt(maxRowsByEnv, maxRowsByStock)
 					wUtil := float64(usedW) / float64(maxInt(1, availRW1))
@@ -526,7 +622,7 @@ func decodeDualLaneSingleContainer(
 						cntDens = 1.5
 					}
 					clearBonus := 0.0
-					if rows*perRow >= g.totalRem {
+					if rows*perRow >= remStock {
 						clearBonus = 0.22
 					}
 					// 若该段耗尽后刚好贴近 dualMaxX，额外加分
@@ -536,7 +632,7 @@ func decodeDualLaneSingleContainer(
 					}
 					// 对短柱或剩余量极大的大件适度延后，让可以清零库存的满高件先放（如 1 号先放完再放 6 号）
 					deferPen := 0.0
-					if pol.preferCount && rows*perRow < g.totalRem && g.unitVolMm3 > 600_000_000 {
+					if pol.preferCount && rows*perRow < remStock && g.unitVolMm3 > 600_000_000 {
 						deferPen = 0.18
 					}
 					sc := 0.42*wUtil + 0.30*hUtil + clearBonus + flushBonus - deferPen
@@ -559,19 +655,21 @@ func decodeDualLaneSingleContainer(
 		// 3B. 双几何组并排右车道段（例如 5 号 620mm + 9 号 760mm = 1380mm 贴右壁填满 1432mm！）
 		for i := 0; i < len(groups); i++ {
 			g1 := groups[i]
-			if g1.totalRem <= 0 || reservedGroupSet[g1.id] {
+			rem1 := availForDual(g1)
+			if rem1 <= 0 {
 				continue
 			}
 			for j := i + 1; j < len(groups); j++ {
 				g2 := groups[j]
-				if g2.totalRem <= 0 || reservedGroupSet[g2.id] {
+				rem2 := availForDual(g2)
+				if rem2 <= 0 {
 					continue
 				}
 				for _, o1 := range g1.sample.Orientations {
 					if o1.L > remL || o1.H > availH {
 						continue
 					}
-					ml1 := computeSafeVerticalLayers(g1.sample, o1, availH, g1.totalRem)
+					ml1 := computeSafeVerticalLayers(g1.sample, o1, availH, rem1)
 					if ml1 < 1 {
 						continue
 					}
@@ -579,7 +677,7 @@ func decodeDualLaneSingleContainer(
 						if o2.L > remL || o2.H > availH {
 							continue
 						}
-						ml2 := computeSafeVerticalLayers(g2.sample, o2, availH, g2.totalRem)
+						ml2 := computeSafeVerticalLayers(g2.sample, o2, availH, rem2)
 						if ml2 < 1 {
 							continue
 						}
@@ -595,8 +693,8 @@ func decodeDualLaneSingleContainer(
 							continue
 						}
 						// 计算两者共同可推进的排数（使两列深度尽量一致且可清空其中一方库存）
-						maxR1 := minInt(remL/o1.L, maxInt(1, g1.totalRem/ml1))
-						maxR2 := minInt(remL/o2.L, maxInt(1, g2.totalRem/ml2))
+						maxR1 := minInt(remL/o1.L, maxInt(1, rem1/ml1))
+						maxR2 := minInt(remL/o2.L, maxInt(1, rem2/ml2))
 						// 限制排数不超过右道包络约束
 						r1, r2 := 1, 1
 						bestPairScore := -1.0
@@ -619,10 +717,10 @@ func decodeDualLaneSingleContainer(
 							d1, d2 := tr1*o1.L, tr2*o2.L
 							dm := float64(minInt(d1, d2)) / float64(maxInt(1, maxInt(d1, d2)))
 							clr := 0.0
-							if tr1*ml1 >= g1.totalRem {
+							if tr1*ml1 >= rem1 {
 								clr += 0.15
 							}
-							if tr2*ml2 >= g2.totalRem {
+							if tr2*ml2 >= rem2 {
 								clr += 0.15
 							}
 							ps := dm + clr
@@ -643,10 +741,10 @@ func decodeDualLaneSingleContainer(
 						cntDens2 := float64(ml2) * 300000.0 / float64(maxInt64(1, int64(o2.L)*int64(o2.W)))
 						avgDens := math.Min(1.5, 0.5*(cntDens1+cntDens2))
 						clearBonus := 0.0
-						if r1*ml1 >= g1.totalRem {
+						if r1*ml1 >= rem1 {
 							clearBonus += 0.18
 						}
-						if r2*ml2 >= g2.totalRem {
+						if r2*ml2 >= rem2 {
 							clearBonus += 0.18
 						}
 						sc := 0.46*wUtil + 0.28*avgH + 0.16*depthMatch + clearBonus
@@ -681,11 +779,11 @@ func decodeDualLaneSingleContainer(
 
 		segMaxX := rightCurX
 		for _, sl := range bestR.slots {
-			for ix := 0; ix < sl.rows && sl.g.totalRem > 0; ix++ {
+			for ix := 0; ix < sl.rows && availForDual(sl.g) > 0; ix++ {
 				px := rightCurX + ix*sl.o.L
-				for iy := 0; iy < sl.cols && sl.g.totalRem > 0; iy++ {
+				for iy := 0; iy < sl.cols && availForDual(sl.g) > 0; iy++ {
 					py := sl.startY + iy*sl.o.W
-					needL := minInt(sl.layers, sl.g.totalRem)
+					needL := minInt(sl.layers, availForDual(sl.g))
 					var colItems []expandedItem
 					if pol.sameModelOnly {
 						colItems = sl.g.peekColumnSameCode(needL)

@@ -3,8 +3,11 @@ package solver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 
 	"container-packing/internal/model"
@@ -393,4 +396,122 @@ func TestAllowLiftInsideDoorValidation(t *testing.T) {
 	if repTall.Valid {
 		t.Fatalf("expected E09 failure when single item H=2600 > DoorHeight=2585 even with AllowLiftInsideDoor=true")
 	}
+}
+
+func TestReal002HybridWidthPatternSolveQuality(t *testing.T) {
+	baseDir := filepath.Join("..", "..", "testdata", "real-world", "REAL-002")
+	cRaw, err := os.ReadFile(filepath.Join(baseDir, "container.json"))
+	if err != nil {
+		t.Fatalf("read REAL-002 container.json: %v", err)
+	}
+	oRaw, err := os.ReadFile(filepath.Join(baseDir, "order.json"))
+	if err != nil {
+		t.Fatalf("read REAL-002 order.json: %v", err)
+	}
+
+	var c model.ContainerType
+	if err := json.Unmarshal(cRaw, &c); err != nil {
+		t.Fatalf("unmarshal container: %v", err)
+	}
+	var ord struct {
+		Items []model.OrderItem `json:"items"`
+	}
+	if err := json.Unmarshal(oRaw, &ord); err != nil {
+		t.Fatalf("unmarshal order: %v", err)
+	}
+
+	logAlts := func(tag string, res *SolveResult) {
+		t.Logf("REAL-002 [%s]: placed=%d/205, util=%.2f%%, steps=%d, stop=%s, alts=%d",
+			tag, res.TotalPlaced, res.TotalUtil*100, res.Plans[0].Summary.StepCount, res.StopReason, len(res.Alternatives))
+		for _, alt := range res.Alternatives {
+			if !alt.Report.Valid {
+				t.Fatalf("REAL-002 [%s] alt %s invalid: %+v", tag, alt.StrategyCode, alt.Report.Issues)
+			}
+			if alt.TotalPlaced+alt.TotalUnplaced != 205 {
+				t.Fatalf("REAL-002 [%s] alt %s quantity conservation violated: placed=%d unplaced=%d",
+					tag, alt.StrategyCode, alt.TotalPlaced, alt.TotalUnplaced)
+			}
+			ps := append([]model.Placement(nil), alt.Plans[0].Placements...)
+			sort.SliceStable(ps, func(i, j int) bool {
+				if ps[i].Z != ps[j].Z {
+					return ps[i].Z < ps[j].Z
+				}
+				if ps[i].X != ps[j].X {
+					return ps[i].X < ps[j].X
+				}
+				return ps[i].Y < ps[j].Y
+			})
+			lnoByID := make(map[string]int, len(ps))
+			layerCnt := make(map[int]int)
+			skuCnt := make(map[string]int)
+			orientCnt := make(map[string]int)
+			maxTopZ := 0
+			for i, p := range ps {
+				if p.Z+p.H > maxTopZ {
+					maxTopZ = p.Z + p.H
+				}
+				skuCnt[p.ItemCode]++
+				orientCnt[fmt.Sprintf("%s(%s:%dx%d)", p.GroupCode, p.Orient, p.L, p.W)]++
+				if p.Z <= 1 {
+					lnoByID[p.ID] = 1
+				} else {
+					maxSup := 0
+					for j := 0; j < i; j++ {
+						b := ps[j]
+						if absInt((b.Z+b.H)-p.Z) <= 1 &&
+							b.X < p.X+p.L && b.X+b.L > p.X &&
+							b.Y < p.Y+p.W && b.Y+b.W > p.Y {
+							if lnoByID[b.ID] > maxSup {
+								maxSup = lnoByID[b.ID]
+							}
+						}
+					}
+					if maxSup > 0 {
+						lnoByID[p.ID] = maxSup + 1
+					} else {
+						lnoByID[p.ID] = 1
+					}
+				}
+				layerCnt[lnoByID[p.ID]]++
+			}
+			var skuParts []string
+			for _, it := range ord.Items {
+				skuParts = append(skuParts, fmt.Sprintf("%s:%d/%d", it.Code, skuCnt[it.Code], it.Quantity))
+			}
+			var oriParts []string
+			for k, v := range orientCnt {
+				oriParts = append(oriParts, fmt.Sprintf("%s=%d", k, v))
+			}
+			sort.Strings(oriParts)
+			t.Logf("  ALT [%s] %s: util=%.2f%%, placed=%d/205, layers=[L1=%d,L2=%d,L3=%d,L4=%d], sameModel=%.1f%%, steps=%d, maxTopZ=%dmm",
+				alt.StrategyCode, alt.StrategyLabel, alt.TotalUtil*100, alt.TotalPlaced,
+				layerCnt[1], layerCnt[2], layerCnt[3], layerCnt[4],
+				alt.SameModelStackRate*100, alt.Plans[0].Summary.StepCount, maxTopZ)
+			t.Logf("    SKUs: %s | Orients: %s", strings.Join(skuParts, ", "), strings.Join(oriParts, ", "))
+		}
+	}
+
+	resStrict, err := Solve(context.Background(), SolveRequest{
+		Container: c,
+		Rules:     model.DefaultRuleConfig(),
+		Items:     ord.Items,
+		Params: model.SolveParams{
+			Mode: "SINGLE", Objective: "VOLUME", MaxContainers: 1,
+			BudgetMode: "EVALUATIONS", MaxEvaluations: 30, Seed: "20261220",
+			BlockBuild: true, MaxItemsPerStep: 12,
+		},
+	})
+	if err != nil {
+		t.Fatalf("REAL-002 strict solve failed: %v", err)
+	}
+	if !resStrict.Report.Valid {
+		t.Fatalf("REAL-002 strict solve invalid: %+v", resStrict.Report.Issues)
+	}
+	if resStrict.TotalPlaced+resStrict.TotalUnplaced != 205 {
+		t.Fatalf("REAL-002 strict quantity conservation violated")
+	}
+	if resStrict.TotalPlaced < 203 || resStrict.TotalUtil < 0.789 {
+		t.Fatalf("expected REAL-002 strict >= 203 items & >= 78.9%% util, got placed=%d util=%.2f%%", resStrict.TotalPlaced, resStrict.TotalUtil*100)
+	}
+	logAlts("STRICT_2585", resStrict)
 }
