@@ -6,6 +6,7 @@ import {
   Calculator,
   Camera,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Crosshair,
@@ -105,7 +106,40 @@ const UNPLACED_REASON_LABELS: Record<string, string> = {
 type LeftTab = 'cargo' | 'display' | 'clip';
 type RightTab = 'stats' | 'detail' | 'unplaced' | 'issues';
 
-export function WorkbenchView() {
+/** 独立 3D 悬停浮层：通过 ref 推送更新，避免 30Hz 鼠标扫过货物时触发 3000 行工作台整页重渲染 */
+function SceneHoverTooltip({
+  subscribe,
+  disabled,
+  getHostWidth,
+}: {
+  subscribe: (setter: (info: HoverInfo | null) => void) => () => void;
+  disabled: boolean;
+  getHostWidth: () => number;
+}) {
+  const [info, setInfo] = useState<HoverInfo | null>(null);
+  useEffect(() => subscribe(setInfo), [subscribe]);
+  if (!info || disabled) return null;
+  return (
+    <div
+      className="pointer-events-none absolute z-30 ind-panel border rounded-md shadow-md px-2.5 py-2 text-xs tabular-nums min-w-[160px]"
+      style={{
+        left: Math.min(info.screenX + 14, getHostWidth() - 190),
+        top: Math.max(12, info.screenY - 10),
+      }}
+    >
+      <div className="font-semibold">{info.placement.id}</div>
+      <div className="ind-text-secondary">
+        {info.placement.l}×{info.placement.w}×{info.placement.h} mm
+      </div>
+      <div className="ind-text-secondary">
+        {info.placement.weightKg == null ? '重量未知' : `${info.placement.weightKg} kg`} ·{' '}
+        {info.placement.levelTag} · 第 {info.placement.step} 步
+      </div>
+    </div>
+  );
+}
+
+export function WorkbenchView({ isActive = true }: { isActive?: boolean }) {
   const {
     theme,
     orders,
@@ -179,6 +213,8 @@ export function WorkbenchView() {
     boxViewStates,
     saveBoxViewState,
     ruleSet,
+    pendingSolveOrderId,
+    setPendingSolveOrderId,
   } = useAppStore();
 
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -189,6 +225,8 @@ export function WorkbenchView() {
   const pollTimerRef = useRef<number | null>(null);
   const recorderRef = useRef<VideoRecorderHandle | null>(null);
   const importSolutionRef = useRef<HTMLInputElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const hoverSetterRef = useRef<((info: HoverInfo | null) => void) | null>(null);
   const orderReqSeqRef = useRef(0);
   const planReqSeqRef = useRef(0);
 
@@ -197,10 +235,20 @@ export function WorkbenchView() {
   const [rightTab, setRightTab] = useState<RightTab>('stats');
   const [viewportMode, setViewportMode] = useState<'3D' | '2D'>('3D');
   const [cargoSearch, setCargoSearch] = useState('');
-  const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
+
+  const subscribeHover = useMemo(
+    () => (setter: (info: HoverInfo | null) => void) => {
+      hoverSetterRef.current = setter;
+      return () => {
+        if (hoverSetterRef.current === setter) hoverSetterRef.current = null;
+      };
+    },
+    [],
+  );
 
   // 分层查看（§16.3）与孤立查看（§15.7）
   const [layerFilterZ, setLayerFilterZ] = useState<number | null>(null);
@@ -334,7 +382,7 @@ export function WorkbenchView() {
           sm?.setSelectedIds(nextIds);
           setRightTab('detail');
         },
-        onHover: (info) => setHoverInfo(info),
+        onHover: (info) => hoverSetterRef.current?.(info),
         onUserOrbit: () => {
           if (cameraModeRef.current === 'FOLLOW') {
             setCameraMode('FREE');
@@ -435,10 +483,22 @@ export function WorkbenchView() {
     };
   }, []);
 
-  // 同步主题与各项显示设置到 SceneManager
+  // 同步主题与各项显示设置到 SceneManager（切到其他 Tab 或 2D 时自动暂停 3D 渲染）
   useEffect(() => {
-    sceneRef.current?.setPaused(viewportMode !== '3D');
-  }, [viewportMode]);
+    sceneRef.current?.setPaused(!isActive || viewportMode !== '3D');
+  }, [isActive, viewportMode]);
+
+  // 点击外部自动收起导出菜单
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [showExportMenu]);
 
   useEffect(() => {
     sceneRef.current?.setTheme(theme);
@@ -489,8 +549,9 @@ export function WorkbenchView() {
     sceneRef.current?.setClipping(clipX, clipY, clipZ);
   }, [clipX, clipY, clipZ]);
 
-  // §26.6 工作台键盘快捷键（输入框/弹窗激活时自动跳过）
+  // §26.6 工作台键盘快捷键（输入框/弹窗激活或非当前 Tab 时自动跳过；手动调整模式支持方向键/R/Del/Ctrl+Z）
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (fieldMode) return;
       const target = e.target as HTMLElement | null;
@@ -503,9 +564,22 @@ export function WorkbenchView() {
       ) {
         return;
       }
+
+      // 手动调整模式支持 Ctrl+Z / Cmd+Z 撤销
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+        if (editMode) {
+          e.preventDefault();
+          undoDraft();
+        }
+        return;
+      }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === 'Escape') {
+        if (showExportMenu) {
+          setShowExportMenu(false);
+          return;
+        }
         if (showAdoptModal) {
           setShowAdoptModal(false);
           return;
@@ -523,15 +597,47 @@ export function WorkbenchView() {
           showToast('已退出孤立查看');
           return;
         }
-        setSelectedIds([]);
-        setSelectedPlacement(null);
-        setSupportInfo(null);
-        sceneRef.current?.setSelectedIds([]);
-        sceneRef.current?.highlightSupportRelations(null);
+        if (selectedPlacement || selectedIds.length > 0) {
+          setSelectedIds([]);
+          setSelectedPlacement(null);
+          setSupportInfo(null);
+          sceneRef.current?.setSelectedIds([]);
+          sceneRef.current?.highlightSupportRelations(null);
+          return;
+        }
+        if (editMode) {
+          toggleEditMode();
+        }
         return;
       }
 
       if (precheckModal || showAdoptModal) return;
+
+      // 手动调整模式快捷操作：方向键步进微调、Shift+方向键一键贴靠、R 旋转90°、Delete 移出
+      if (editMode && selectedPlacement) {
+        if (e.key === 'r' || e.key === 'R') {
+          e.preventDefault();
+          handleSafeRotate(selectedPlacement.id);
+          return;
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          handleSafeRemove(selectedPlacement.id);
+          return;
+        }
+        const dirMap: Record<string, SnapDirection> = {
+          ArrowLeft: 'left',
+          ArrowRight: 'right',
+          ArrowUp: 'rear',
+          ArrowDown: 'door',
+        };
+        const dir = dirMap[e.key];
+        if (dir) {
+          e.preventDefault();
+          handleSafeSlide(selectedPlacement.id, dir, e.shiftKey ? undefined : snapMm);
+          return;
+        }
+      }
 
       switch (e.key) {
         case ' ':
@@ -589,7 +695,21 @@ export function WorkbenchView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fieldMode, precheckModal, showAdoptModal, showSolveConfig, isolatedIds]);
+  }, [
+    isActive,
+    fieldMode,
+    precheckModal,
+    showAdoptModal,
+    showSolveConfig,
+    showExportMenu,
+    isolatedIds,
+    editMode,
+    selectedPlacement,
+    selectedIds,
+    snapMm,
+    draftPlacements,
+    draftUndoStack,
+  ]);
 
   useEffect(() => {
     animRef.current?.setSpeed(speed);
@@ -704,17 +824,29 @@ export function WorkbenchView() {
     window.addEventListener('mouseup', onUp);
   };
 
-  // §8.2 求解前预检 -> 若有 ERROR 阻断，有 WARN 弹窗确认，否则直接求解
+  // 订单管理“保存并求解”一键联动：订单加载就绪后自动发起求解
+  useEffect(() => {
+    if (!isActive || !pendingSolveOrderId || currentOrderId !== pendingSolveOrderId) return;
+    if (!orderDetail) return;
+    setPendingSolveOrderId(null);
+    void handleSolve();
+  }, [isActive, pendingSolveOrderId, currentOrderId, orderDetail]);
+
+  // §8.2 求解前预检：仅阻断性 ERROR 弹窗拦截；非阻塞 WARNING 直接开始求解并温和提示，日常求解一步到位
   const handleSolve = async () => {
     if (!currentOrderId) return;
     setBanner(null);
     setShowSolveConfig(false);
     try {
       const pre = await api.precheckOrder(currentOrderId);
-      const hasAlert = !pre.pass || pre.issues.some((i) => i.level === 'ERROR' || i.level === 'WARNING');
-      if (hasAlert) {
+      const hasBlockingError = !pre.pass || pre.issues.some((i) => i.level === 'ERROR');
+      if (hasBlockingError) {
         setPrecheckModal(pre);
         return;
+      }
+      const warnCount = pre.issues.filter((i) => i.level === 'WARNING').length;
+      if (warnCount > 0) {
+        showToast(`预检通过（含 ${warnCount} 项非阻塞提示），正在计算...`);
       }
       await executeSolve();
     } catch (e) {
@@ -1223,18 +1355,22 @@ export function WorkbenchView() {
   const displayStepNum = activeStep ?? (completedStep > 0 ? completedStep : 1);
   const currentStepInfo = steps.find((s) => s.step === displayStepNum) ?? null;
 
-  // §23.4 实时增量统计（仅统计已到位件数）
+  const sortedActivePlacements = useMemo(
+    () => activePlacements.slice().sort((a, b) => a.seq - b.seq),
+    [activePlacements],
+  );
+
+  // §23.4 实时增量统计（仅统计已到位件数，避免动画帧重复排序）
   const liveStats = useMemo(() => {
     if (!currentPlan) return null;
-    const sorted = activePlacements.slice().sort((a, b) => a.seq - b.seq);
-    const count = editMode ? sorted.length : Math.min(arrivedCount, sorted.length);
-    const arrived = sorted.slice(0, count);
+    const count = editMode ? sortedActivePlacements.length : Math.min(arrivedCount, sortedActivePlacements.length);
     const cVol = currentPlan.container.lengthMm * currentPlan.container.widthMm * currentPlan.container.heightMm;
     let vol = 0;
     let weight = 0;
     let unknownWeight = 0;
     let wx = 0, wy = 0, wz = 0;
-    for (const p of arrived) {
+    for (let i = 0; i < count; i++) {
+      const p = sortedActivePlacements[i];
       vol += p.l * p.w * p.h;
       if (p.weightKg == null) {
         unknownWeight++;
@@ -1248,14 +1384,14 @@ export function WorkbenchView() {
     const cog = weight > 0 && unknownWeight === 0 ? { x: wx / weight, y: wy / weight, z: wz / weight } : null;
     return {
       placedCount: count,
-      totalInBox: sorted.length,
+      totalInBox: sortedActivePlacements.length,
       utilization: cVol > 0 ? vol / cVol : 0,
       totalWeightKg: weight,
       unknownWeightCount: unknownWeight,
       weightUtilization: currentPlan.container.maxWeightKg > 0 ? weight / currentPlan.container.maxWeightKg : 0,
       cog,
     };
-  }, [currentPlan, activePlacements, arrivedCount, editMode]);
+  }, [currentPlan, sortedActivePlacements, arrivedCount, editMode]);
 
   // 实时同步重心球位置
   useEffect(() => {
@@ -1400,25 +1536,6 @@ export function WorkbenchView() {
               e.target.value = '';
             }}
           />
-          <button
-            onClick={() => importSolutionRef.current?.click()}
-            disabled={!currentOrderId}
-            className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] disabled:opacity-40 cursor-pointer"
-            title="导入外部 JSON 方案并由后端权威校验"
-          >
-            <Upload className="w-3.5 h-3.5" /> 导入
-          </button>
-
-          {currentSolution && (
-            <a
-              href={api.exportSolutionUrl(currentSolution.id)}
-              download={`solution-${currentSolution.id}.json`}
-              className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff]"
-              title="导出整组方案 JSON"
-            >
-              <Download className="w-3.5 h-3.5" /> 导出
-            </a>
-          )}
 
           {currentPlan && (
             <button
@@ -1428,7 +1545,7 @@ export function WorkbenchView() {
                   ? 'border-[#1677ff] bg-[#1677ff] text-white'
                   : 'ind-border hover:border-[#1677ff]'
               }`}
-              title="开启/退出简单化手动调整（严格受物理约束保护，3D与2D同步生效）"
+              title="开启/退出安全手动调整（支持方向键微调、Shift+方向键贴靠、R旋转90°、Del移出、Ctrl+Z撤销）"
             >
               <Move className="w-3.5 h-3.5" /> {editMode ? '退出调整' : '手动调整'}
             </button>
@@ -1454,11 +1571,33 @@ export function WorkbenchView() {
             </button>
           )}
 
+          <label
+            className={`h-8 px-2.5 rounded border text-xs flex items-center gap-1.5 cursor-pointer select-none transition ${
+              allowLiftInsideDoor
+                ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff] font-medium'
+                : 'ind-border ind-subtle ind-text-secondary hover:border-[#1677ff]'
+            }`}
+            title="开启后单件过门即可，箱内按箱体内高举升堆叠（如 40HQ 2698mm）"
+          >
+            <input
+              type="checkbox"
+              checked={allowLiftInsideDoor}
+              onChange={(e) => setAllowLiftInsideDoor(e.target.checked)}
+              className="accent-[#1677ff]"
+            />
+            箱内举升
+          </label>
+
           <button
             onClick={() => setShowSolveConfig((v) => !v)}
-            className="h-8 px-2.5 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
+            className={`h-8 px-2.5 rounded border text-xs flex items-center gap-1 cursor-pointer ${
+              showSolveConfig
+                ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                : 'ind-border hover:border-[#1677ff]'
+            }`}
+            title="展开/收起求解模式、目标与时间预算设置"
           >
-            <Settings className="w-3.5 h-3.5" /> 求解设置
+            <Settings className="w-3.5 h-3.5" /> 选项
           </button>
 
           {isSolving ? (
@@ -2234,25 +2373,12 @@ export function WorkbenchView() {
             </div>
           )}
 
-          {/* §15.1 鼠标悬停轻量浮层 Tooltip */}
-          {hoverInfo && !editMode && (
-            <div
-              className="pointer-events-none absolute z-30 ind-panel border rounded-md shadow-md px-2.5 py-2 text-xs tabular-nums min-w-[160px]"
-              style={{
-                left: Math.min(hoverInfo.screenX + 14, (sceneHostRef.current?.clientWidth ?? 800) - 190),
-                top: Math.max(12, hoverInfo.screenY - 10),
-              }}
-            >
-              <div className="font-semibold">{hoverInfo.placement.id}</div>
-              <div className="ind-text-secondary">
-                {hoverInfo.placement.l}×{hoverInfo.placement.w}×{hoverInfo.placement.h} mm
-              </div>
-              <div className="ind-text-secondary">
-                {hoverInfo.placement.weightKg == null ? '重量未知' : `${hoverInfo.placement.weightKg} kg`} ·{' '}
-                {hoverInfo.placement.levelTag} · 第 {hoverInfo.placement.step} 步
-              </div>
-            </div>
-          )}
+          {/* §15.1 鼠标悬停轻量浮层 Tooltip（独立订阅，零工作台重渲染） */}
+          <SceneHoverTooltip
+            subscribe={subscribeHover}
+            disabled={editMode}
+            getHostWidth={() => sceneHostRef.current?.clientWidth ?? 800}
+          />
 
           {/* 短提示 Toast（如「已切换为自由视角」） */}
           {toastMsg && (
@@ -2894,41 +3020,9 @@ export function WorkbenchView() {
             </button>
 
             <button
-              onClick={handleScreenshot}
-              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
-              title="导出当前 3D 视口 PNG 截图"
-            >
-              <Camera className="w-3.5 h-3.5" /> PNG
-            </button>
-
-            <button
-              onClick={handleFourViewScreenshot}
-              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
-              title="导出等轴测/俯视/左视/箱门四视角合页 PNG"
-            >
-              <Grid2x2 className="w-3.5 h-3.5" /> 四视角
-            </button>
-
-            <button
-              onClick={() => void handleExportPdf()}
-              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
-              title="导出中文 PDF 装箱指导书（含四视角与未装清单）"
-            >
-              <FileText className="w-3.5 h-3.5" /> PDF
-            </button>
-
-            <button
-              onClick={handleExportDxf}
-              className="h-8 px-2 rounded border ind-border text-xs flex items-center gap-1 hover:border-[#1677ff] cursor-pointer"
-              title="导出 AutoCAD DXF 图纸（含 3D 模型与 2D 工程三视图，单位 mm）"
-            >
-              <FileCode2 className="w-3.5 h-3.5" /> CAD(DXF)
-            </button>
-
-            <button
               onClick={handleToggleRecordVideo}
               disabled={!isRecording && !videoSupported}
-              className={`h-8 px-2 rounded border text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer ${
+              className={`h-8 px-2.5 rounded border text-xs flex items-center gap-1 disabled:opacity-40 cursor-pointer ${
                 isRecording
                   ? 'border-[#cf1322] bg-[#cf1322] text-white'
                   : 'ind-border hover:border-[#1677ff]'
@@ -2941,6 +3035,89 @@ export function WorkbenchView() {
             >
               <Video className="w-3.5 h-3.5" /> {isRecording ? '停止录制' : '录屏'}
             </button>
+
+            {/* 统一导出 / 导入收纳菜单，减少底部按钮拥挤 */}
+            <div ref={exportMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowExportMenu((v) => !v)}
+                className={`h-8 px-2.5 rounded border text-xs flex items-center gap-1 cursor-pointer ${
+                  showExportMenu
+                    ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                    : 'ind-border hover:border-[#1677ff]'
+                }`}
+                title="导出 PDF / 截图 / CAD(DXF) / JSON 或导入外部方案"
+              >
+                <Download className="w-3.5 h-3.5" /> 导出/导入
+                <ChevronDown className="w-3 h-3" />
+              </button>
+              {showExportMenu && (
+                <div className="absolute right-0 bottom-full mb-1.5 w-48 ind-panel border rounded-lg shadow-lg py-1 z-40 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      void handleExportPdf();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-[#1677ff]" /> PDF 装箱指导书
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      handleScreenshot();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" /> 当前视角 PNG 截图
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      handleFourViewScreenshot();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Grid2x2 className="w-3.5 h-3.5" /> 四视角合页 PNG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      void handleExportDxf();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5" /> AutoCAD 图纸 (DXF)
+                  </button>
+                  <div className="my-1 border-t ind-border" />
+                  {currentSolution && (
+                    <a
+                      href={api.exportSolutionUrl(currentSolution.id)}
+                      download={`solution-${currentSolution.id}.json`}
+                      onClick={() => setShowExportMenu(false)}
+                      className="w-full px-3 py-2 text-left hover:bg-blue-500/10 flex items-center gap-2"
+                    >
+                      <Download className="w-3.5 h-3.5" /> 导出整组方案 JSON
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!currentOrderId}
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      importSolutionRef.current?.click();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-blue-500/10 flex items-center gap-2 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" /> 导入外部方案 JSON
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </footer>
       )}

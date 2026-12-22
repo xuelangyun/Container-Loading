@@ -43,6 +43,8 @@ export class CargoRenderer {
 
   private colorMode: ColorMode = 'TYPE';
   private completedStep = 0;
+  private prevCompletedStep = -1;
+  private prevActiveIndices = new Set<number>();
   private ghostMode = false;
   private showEdges = true;
 
@@ -145,6 +147,8 @@ export class CargoRenderer {
     }
 
     this.completedStep = maxStep;
+    this.prevCompletedStep = -1;
+    this.prevActiveIndices.clear();
     this.refreshColors();
     this.applyVisibility(null);
 
@@ -253,6 +257,7 @@ export class CargoRenderer {
   }
 
   public setCompletedStep(step: number, animOverrides?: Map<string, InstanceOverride> | null): void {
+    const prevStep = this.completedStep;
     this.completedStep = step;
     this.lastOverrides = animOverrides ?? null;
 
@@ -277,47 +282,107 @@ export class CargoRenderer {
       this.refreshColors();
     }
 
-    this.applyVisibility(this.lastOverrides);
+    // 增量更新路径：动画帧仅刷新发生移动或跨越步骤边界的实例，避免每帧全量重写 O(N) 矩阵与边线
+    if (this.prevCompletedStep >= 0 && this.solidMesh && this.ghostMesh) {
+      this.applyVisibilityIncremental(prevStep, step, this.lastOverrides);
+    } else {
+      this.applyVisibility(this.lastOverrides);
+    }
+  }
+
+  private updateInstanceVisibilityAt(i: number, animOverrides: Map<string, InstanceOverride> | null): void {
+    if (!this.solidMesh || !this.ghostMesh) return;
+    const p = this.placements[i];
+    const hiddenByType = this.hiddenItemCodes.has(p.itemCode);
+    const hiddenByIsolate = this.isolatedIds !== null && !this.isolatedIds.has(p.id);
+    const hiddenByLayer =
+      this.layerFilterZ !== null &&
+      ((this.layerFilterMode === 'EXACT' && p.z !== this.layerFilterZ) ||
+        (this.layerFilterMode === 'UP_TO' && p.z > this.layerFilterZ));
+
+    if (hiddenByType || hiddenByIsolate || hiddenByLayer) {
+      this.solidMesh.setMatrixAt(i, this.zeroMatrix);
+      if (hiddenByIsolate && this.ghostMode && !hiddenByType && !hiddenByLayer) {
+        this.writeGhostInstance(i, p.x, p.y, p.z, p.l, p.w, p.h);
+      } else {
+        this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
+      }
+      this.clearEdgeBox(i);
+      return;
+    }
+
+    const ov = animOverrides?.get(p.id);
+    if (ov) {
+      this.writeSolidInstance(i, ov.x, ov.y, ov.z, p.l, p.w, p.h);
+      this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
+    } else if (p.step <= this.completedStep) {
+      this.writeSolidInstance(i, p.x, p.y, p.z, p.l, p.w, p.h);
+      this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
+    } else {
+      this.solidMesh.setMatrixAt(i, this.zeroMatrix);
+      this.clearEdgeBox(i);
+      if (this.ghostMode) {
+        this.writeGhostInstance(i, p.x, p.y, p.z, p.l, p.w, p.h);
+      } else {
+        this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
+      }
+    }
+  }
+
+  private applyVisibilityIncremental(
+    prevStep: number,
+    nextStep: number,
+    animOverrides: Map<string, InstanceOverride> | null,
+  ): void {
+    if (!this.solidMesh || !this.ghostMesh) return;
+    const dirty = new Set<number>(this.prevActiveIndices);
+    const nextActive = new Set<number>();
+
+    if (animOverrides) {
+      for (const id of animOverrides.keys()) {
+        const idx = this.idToIndex.get(id);
+        if (idx !== undefined) {
+          dirty.add(idx);
+          nextActive.add(idx);
+        }
+      }
+    }
+
+    if (prevStep !== nextStep) {
+      const lo = Math.min(prevStep, nextStep);
+      const hi = Math.max(prevStep, nextStep);
+      for (let i = 0; i < this.placements.length; i++) {
+        const st = this.placements[i].step;
+        if (st > lo && st <= hi) {
+          dirty.add(i);
+        }
+      }
+    }
+
+    this.prevActiveIndices = nextActive;
+    this.prevCompletedStep = nextStep;
+    if (dirty.size === 0) return;
+
+    for (const i of dirty) {
+      this.updateInstanceVisibilityAt(i, animOverrides);
+    }
+    this.solidMesh.instanceMatrix.needsUpdate = true;
+    this.ghostMesh.instanceMatrix.needsUpdate = true;
+    this.markEdgesDirty();
   }
 
   public applyVisibility(animOverrides: Map<string, InstanceOverride> | null): void {
     if (!this.solidMesh || !this.ghostMesh) return;
+    this.prevActiveIndices.clear();
+    if (animOverrides) {
+      for (const id of animOverrides.keys()) {
+        const idx = this.idToIndex.get(id);
+        if (idx !== undefined) this.prevActiveIndices.add(idx);
+      }
+    }
+    this.prevCompletedStep = this.completedStep;
     for (let i = 0; i < this.placements.length; i++) {
-      const p = this.placements[i];
-      const hiddenByType = this.hiddenItemCodes.has(p.itemCode);
-      const hiddenByIsolate = this.isolatedIds !== null && !this.isolatedIds.has(p.id);
-      const hiddenByLayer =
-        this.layerFilterZ !== null &&
-        ((this.layerFilterMode === 'EXACT' && p.z !== this.layerFilterZ) ||
-          (this.layerFilterMode === 'UP_TO' && p.z > this.layerFilterZ));
-
-      if (hiddenByType || hiddenByIsolate || hiddenByLayer) {
-        this.solidMesh.setMatrixAt(i, this.zeroMatrix);
-        if (hiddenByIsolate && this.ghostMode && !hiddenByType && !hiddenByLayer) {
-          this.writeGhostInstance(i, p.x, p.y, p.z, p.l, p.w, p.h);
-        } else {
-          this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
-        }
-        this.clearEdgeBox(i);
-        continue;
-      }
-
-      const ov = animOverrides?.get(p.id);
-      if (ov) {
-        this.writeSolidInstance(i, ov.x, ov.y, ov.z, p.l, p.w, p.h);
-        this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
-      } else if (p.step <= this.completedStep) {
-        this.writeSolidInstance(i, p.x, p.y, p.z, p.l, p.w, p.h);
-        this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
-      } else {
-        this.solidMesh.setMatrixAt(i, this.zeroMatrix);
-        this.clearEdgeBox(i);
-        if (this.ghostMode) {
-          this.writeGhostInstance(i, p.x, p.y, p.z, p.l, p.w, p.h);
-        } else {
-          this.ghostMesh.setMatrixAt(i, this.zeroMatrix);
-        }
-      }
+      this.updateInstanceVisibilityAt(i, animOverrides);
     }
     this.solidMesh.instanceMatrix.needsUpdate = true;
     this.ghostMesh.instanceMatrix.needsUpdate = true;

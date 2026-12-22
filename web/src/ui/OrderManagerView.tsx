@@ -56,6 +56,7 @@ export function OrderManagerView() {
     currentOrderId,
     setCurrentOrderId,
     setActiveTab,
+    setPendingSolveOrderId,
   } = useAppStore();
 
   const [templates, setTemplates] = useState<CargoTemplate[]>([]);
@@ -126,7 +127,7 @@ export function OrderManagerView() {
     });
   };
 
-  const handleSave = async () => {
+  const handleSave = async (solveAfterSave = false) => {
     if (!editing) return;
     if (!editing.name.trim()) {
       showMsg('err', '请输入订单名称');
@@ -154,6 +155,11 @@ export function OrderManagerView() {
       setIsNew(false);
       setEditing({ ...saved, items: saved.items ?? [] });
       await refreshOrders(saved.id);
+      if (solveAfterSave) {
+        setPendingSolveOrderId(saved.id);
+        setActiveTab('workbench');
+        return;
+      }
       showMsg('ok', isNew ? '订单已创建' : `订单已保存（修订号 rev.${saved.revision}）`);
     } catch (e: unknown) {
       showMsg('err', e instanceof Error ? e.message : '保存失败');
@@ -390,27 +396,27 @@ export function OrderManagerView() {
                 </div>
                 <div className="flex items-center gap-2">
                   {!isNew && (
-                    <>
-                      <button
-                        onClick={() => void handlePrecheck()}
-                        className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1 cursor-pointer"
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" /> 装载前预检
-                      </button>
-                      <button
-                        onClick={() => handleGoWorkbench(editing.id)}
-                        className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5" /> 进入工作台求解
-                      </button>
-                    </>
+                    <button
+                      onClick={() => void handlePrecheck()}
+                      className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" /> 预检
+                    </button>
                   )}
                   <button
-                    onClick={() => void handleSave()}
+                    onClick={() => void handleSave(false)}
                     disabled={saving}
-                    className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    className="px-3 py-1.5 rounded border border-blue-600 text-blue-600 bg-white hover:bg-blue-50 disabled:opacity-50 text-xs font-medium flex items-center gap-1 cursor-pointer"
                   >
-                    <Save className="w-3.5 h-3.5" /> {saving ? '保存中...' : '保存订单'}
+                    <Save className="w-3.5 h-3.5" /> {saving ? '保存中...' : '仅保存'}
+                  </button>
+                  <button
+                    onClick={() => void handleSave(true)}
+                    disabled={saving}
+                    className="px-3.5 py-1.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    title="保存当前订单并直接进入工作台自动求解"
+                  >
+                    <Play className="w-3.5 h-3.5" /> {saving ? '处理中...' : '保存并求解'}
                   </button>
                 </div>
               </div>

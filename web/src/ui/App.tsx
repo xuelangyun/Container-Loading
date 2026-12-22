@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Box,
   CheckCircle2,
@@ -13,13 +13,15 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useAppStore, type NavTab } from '../store/useAppStore';
-import { FieldView } from './FieldView';
-import { HomeView } from './HomeView';
-import { MasterDataView } from './MasterDataView';
-import { OrderManagerView } from './OrderManagerView';
-import { SolutionsView } from './SolutionsView';
-import { SystemView } from './SystemView';
 import { WorkbenchView } from './WorkbenchView';
+
+// 非默认工作台页面按需懒加载：首屏不下载 Excel 导入引擎（xlsx ~333KB）与低频管理页
+const HomeView = lazy(() => import('./HomeView').then((m) => ({ default: m.HomeView })));
+const OrderManagerView = lazy(() => import('./OrderManagerView').then((m) => ({ default: m.OrderManagerView })));
+const SolutionsView = lazy(() => import('./SolutionsView').then((m) => ({ default: m.SolutionsView })));
+const MasterDataView = lazy(() => import('./MasterDataView').then((m) => ({ default: m.MasterDataView })));
+const SystemView = lazy(() => import('./SystemView').then((m) => ({ default: m.SystemView })));
+const FieldView = lazy(() => import('./FieldView').then((m) => ({ default: m.FieldView })));
 
 function tryCloseBrowserTab(): void {
   try {
@@ -175,15 +177,32 @@ export function App() {
           </button>
         </div>
       </header>
-      <main className="flex-1 min-h-0 overflow-hidden">
-        {activeTab === 'home' && <HomeView />}
-        {activeTab === 'workbench' && <WorkbenchView />}
-        {activeTab === 'orders' && <OrderManagerView />}
-        {activeTab === 'solutions' && <SolutionsView />}
-        {activeTab === 'master' && <MasterDataView />}
-        {activeTab === 'system' && <SystemView />}
+      <main className="flex-1 min-h-0 overflow-hidden relative">
+        {/* 装箱工作台挂载后保持存活，切换 Tab 时仅隐藏并暂停 WebGL，返回瞬切零重建 */}
+        <div className={activeTab === 'workbench' ? 'h-full w-full' : 'hidden'}>
+          <WorkbenchView isActive={activeTab === 'workbench'} />
+        </div>
+        {activeTab !== 'workbench' && (
+          <Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center text-xs ind-text-secondary">
+                正在加载页面...
+              </div>
+            }
+          >
+            {activeTab === 'home' && <HomeView />}
+            {activeTab === 'orders' && <OrderManagerView />}
+            {activeTab === 'solutions' && <SolutionsView />}
+            {activeTab === 'master' && <MasterDataView />}
+            {activeTab === 'system' && <SystemView />}
+          </Suspense>
+        )}
       </main>
-      {fieldMode && <FieldView onExit={() => setFieldMode(false)} onSwitchPlan={(planId) => void handleFieldSwitchPlan(planId)} />}
+      {fieldMode && (
+        <Suspense fallback={null}>
+          <FieldView onExit={() => setFieldMode(false)} onSwitchPlan={(planId) => void handleFieldSwitchPlan(planId)} />
+        </Suspense>
+      )}
       {showExitConfirm && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="ind-panel border rounded-xl shadow-xl max-w-sm w-full p-5 space-y-4">

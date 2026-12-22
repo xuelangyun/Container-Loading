@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   Download,
   FileText,
   ImageDown,
@@ -70,6 +71,47 @@ interface DragPreviewState {
   moved: boolean;
 }
 
+/** 独立悬停状态栏：鼠标扫过数百个 SVG 货物块时仅刷新此轻量条，零整图重渲染 */
+function PlanarHoverBar({
+  subscribe,
+  selectedItem,
+  displayNoByCode,
+}: {
+  subscribe: (setter: (p: Placement | null) => void) => () => void;
+  selectedItem: Placement | null;
+  displayNoByCode: Map<string, string>;
+}) {
+  const [hovered, setHovered] = useState<Placement | null>(null);
+  useEffect(() => subscribe(setHovered), [subscribe]);
+  const active = hovered ?? selectedItem;
+
+  return (
+    <div className="mt-3 pt-2 border-t ind-border flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+      {active ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-[#1677ff]">
+            #{displayNoByCode.get(active.itemCode) ?? ''} {active.id}
+          </span>
+          <span>型号：{active.itemCode}</span>
+          <span className="font-medium">
+            摆法：横 {active.w} × 纵 {active.l} × 高 {active.h} mm
+            <span className="ind-text-secondary font-normal ml-1">
+              (上横边=沿箱宽 · 左竖边=沿箱长 · H=竖高)
+            </span>
+          </span>
+          <span className="ind-text-secondary">
+            坐标：({active.x}, {active.y}, {active.z}) mm
+          </span>
+        </div>
+      ) : (
+        <span className="ind-text-secondary">
+          同款同朝向仅在 1 个代表件的对应边上标注宽/长/高（上横边=沿箱宽，左竖边=沿箱长，H=竖高）；Ctrl+滚轮缩放，点选或悬停查看详情。
+        </span>
+      )}
+    </div>
+  );
+}
+
 /**
  * 二维平面装箱图视图（含摆放长×宽×高展示、美化简洁导出、严格物理约束手动调整）：
  * - 严格按正式 Placement 坐标与真实比例 (w × l) 绘制
@@ -106,11 +148,34 @@ export function PlanarDrawingView({
   const [showDims, setShowDims] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [activeLayerFilter, setActiveLayerFilter] = useState<number | null>(null);
-  const [hovered, setHovered] = useState<Placement | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [swapSourceId, setSwapSourceId] = useState<string | null>(null);
   const [dragState, setDragState] = useState<DragPreviewState | null>(null);
   const svgContainerRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const hoverSetterRef = useRef<((p: Placement | null) => void) | null>(null);
+
+  const subscribeHover = useMemo(
+    () => (setter: (p: Placement | null) => void) => {
+      hoverSetterRef.current = setter;
+      return () => {
+        if (hoverSetterRef.current === setter) hoverSetterRef.current = null;
+      };
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [showExportMenu]);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selectedItem = useMemo(
@@ -338,8 +403,6 @@ export function PlanarDrawingView({
     onSelectPlacement(p);
   };
 
-  const activeInfoItem = hovered ?? selectedItem;
-
   return (
     <div className="h-full w-full flex flex-col bg-[var(--color-page-bg)] text-[var(--color-text-primary)] overflow-hidden">
       {/* 顶部简洁工具栏 */}
@@ -446,33 +509,56 @@ export function PlanarDrawingView({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={handleExportSvg}
-            className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="导出美化简洁矢量 SVG（含右侧图例与摆放长宽高）"
-          >
-            <Download className="w-3.5 h-3.5" /> SVG
-          </button>
-          <button
-            type="button"
-            onClick={handleExportPng}
-            className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] flex items-center gap-1 cursor-pointer"
-            title="导出高清 PNG 图片（含右侧图例与摆放长宽高）"
-          >
-            <ImageDown className="w-3.5 h-3.5" /> PNG
-          </button>
-          <button
-            type="button"
-            disabled={exportingPdf}
-            onClick={() => {
-              void handleExportPdf();
-            }}
-            className="h-7 px-2.5 rounded border ind-border hover:border-[#1677ff] disabled:opacity-50 flex items-center gap-1 cursor-pointer"
-            title="导出高清 A4 横向 PDF（含右侧图例与摆放长宽高）"
-          >
-            <FileText className="w-3.5 h-3.5" /> {exportingPdf ? '导出中...' : 'PDF'}
-          </button>
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setShowExportMenu((v) => !v)}
+              disabled={exportingPdf}
+              className={`h-7 px-2.5 rounded border flex items-center gap-1 cursor-pointer ${
+                showExportMenu
+                  ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff]'
+                  : 'ind-border hover:border-[#1677ff]'
+              }`}
+              title="导出美化简洁平面图（PNG / A4 横向 PDF / SVG）"
+            >
+              <Download className="w-3.5 h-3.5" /> {exportingPdf ? '导出中...' : '导出'}
+              <ChevronDown className="w-3 h-3" />
+            </button>
+            {showExportMenu && (
+              <div className="absolute right-0 top-full mt-1 w-40 ind-panel border rounded-lg shadow-lg py-1 z-40 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    handleExportPng();
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <ImageDown className="w-3.5 h-3.5 text-[#1677ff]" /> 高清 PNG 图片
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    void handleExportPdf();
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[#1677ff]" /> A4 横向 PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    handleExportSvg();
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-blue-500/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> 矢量 SVG 图纸
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={handlePrintPlanar}
@@ -607,9 +693,15 @@ export function PlanarDrawingView({
 
       {/* 主体：左侧多层并排 SVG 图纸 + 右侧型号图例与数量核对 */}
       <div className="flex-1 min-h-0 flex flex-col xl:flex-row overflow-hidden">
-        {/* 多层 SVG 工程图画布区 */}
+        {/* 多层 SVG 工程图画布区（支持 Ctrl+滚轮缩放） */}
         <div
           ref={svgContainerRef}
+          onWheel={(e) => {
+            if (!e.ctrlKey && !e.metaKey) return;
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.12 : -0.12;
+            setZoom((z) => Math.max(0.6, Math.min(2.2, +(z + delta).toFixed(2))));
+          }}
           className="flex-1 min-w-0 min-h-0 overflow-auto p-4 flex flex-col justify-between"
         >
           {visibleLayers.length === 0 ? (
@@ -725,8 +817,8 @@ export function PlanarDrawingView({
                           key={p.id}
                           onClick={() => handleBoxClick(p)}
                           onPointerDown={(e) => beginPlanarDrag(e, p, ly.layerNo)}
-                          onMouseEnter={() => setHovered(p)}
-                          onMouseLeave={() => setHovered((cur) => (cur?.id === p.id ? null : cur))}
+                          onMouseEnter={() => hoverSetterRef.current?.(p)}
+                          onMouseLeave={() => hoverSetterRef.current?.(null)}
                           style={{
                             cursor: editMode ? (swapSourceId ? 'crosshair' : 'grab') : 'pointer',
                             opacity: dimmed ? 0.22 : isDraggingThis ? 0.85 : 1,
@@ -806,30 +898,12 @@ export function PlanarDrawingView({
             </div>
           )}
 
-          {/* 底部常驻单件摆放长宽高信息条 */}
-          <div className="mt-3 pt-2 border-t ind-border flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-            {activeInfoItem ? (
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="font-semibold text-[#1677ff]">
-                  #{displayNoByCode.get(activeInfoItem.itemCode) ?? ''} {activeInfoItem.id}
-                </span>
-                <span>型号：{activeInfoItem.itemCode}</span>
-                <span className="font-medium">
-                  摆法：横 {activeInfoItem.w} × 纵 {activeInfoItem.l} × 高 {activeInfoItem.h} mm
-                  <span className="ind-text-secondary font-normal ml-1">
-                    (上横边=沿箱宽 · 左竖边=沿箱长 · H=竖高)
-                  </span>
-                </span>
-                <span className="ind-text-secondary">
-                  坐标：({activeInfoItem.x}, {activeInfoItem.y}, {activeInfoItem.z}) mm
-                </span>
-              </div>
-            ) : (
-              <span className="ind-text-secondary">
-                同款同朝向仅在 1 个代表件的对应边上标注宽/长/高（上横边=沿箱宽，左竖边=沿箱长，H=竖高）；点选或悬停任意货物可查看详情。
-              </span>
-            )}
-          </div>
+          {/* 底部常驻单件摆放长宽高信息条（独立订阅，零整图重渲染） */}
+          <PlanarHoverBar
+            subscribe={subscribeHover}
+            selectedItem={selectedItem}
+            displayNoByCode={displayNoByCode}
+          />
         </div>
 
         {/* 右侧型号图例与数量核对表 */}

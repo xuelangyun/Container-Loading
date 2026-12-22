@@ -169,6 +169,10 @@ interface AppState {
   // 多箱独立观察状态缓存（第 9.4 节）
   boxViewStates: Record<number, BoxViewState>;
   saveBoxViewState: (planId: number, state: BoxViewState) => void;
+
+  // 订单管理“保存并求解”一键触发信号
+  pendingSolveOrderId: number | null;
+  setPendingSolveOrderId: (orderId: number | null) => void;
 }
 
 export const useAppStore = create<AppState>((set) => ({
@@ -330,4 +334,7 @@ export const useAppStore = create<AppState>((set) => ({
     set((s) => ({
       boxViewStates: { ...s.boxViewStates, [planId]: state },
     })),
+
+  pendingSolveOrderId: null,
+  setPendingSolveOrderId: (pendingSolveOrderId) => set({ pendingSolveOrderId }),
 }));
