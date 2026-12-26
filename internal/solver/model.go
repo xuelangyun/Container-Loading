@@ -33,8 +33,10 @@ type SolveRequest struct {
 
 // AlternativeSolution 表示一次求解产出的备选合法方案（不同堆叠策略权衡）。
 type AlternativeSolution struct {
-	StrategyCode       string // MAX_UTIL | BALANCED | SAME_MODEL
+	StrategyCode       string // MAX_UTIL | BALANCED | SAME_MODEL | MAX_COUNT | FREE_LAYOUT
 	StrategyLabel      string
+	Relaxed            bool              // true 表示自由极限参考方案（放宽顺序/门高/支撑率至>=30%）
+	Rules              *model.RuleConfig // 非 nil 时覆盖该备选方案落库与复检使用的规则快照
 	SameModelStackRate float64
 	HasVerticalStack   bool
 	Plans              []model.Plan
@@ -117,7 +119,7 @@ func computeEffectiveBounds(c model.ContainerType, r model.RuleConfig) effective
 	minY := r.ClearanceMm.Left
 	maxY := c.WidthMm - r.ClearanceMm.Right
 	maxZ := c.HeightMm - r.ClearanceMm.Top
-	if !r.AllowLiftInsideDoor {
+	if !r.AllowLiftInsideDoor && !r.RelaxedLayout {
 		if doorMinY > minY {
 			minY = doorMinY
 		}
@@ -213,7 +215,7 @@ func preprocessItems(c model.ContainerType, r model.RuleConfig, items []model.Or
 			if l > availL || w > availW || h > availH {
 				continue
 			}
-			if (c.LoadingMode == "" || c.LoadingMode == "DOOR") && (w > b.doorMaxW || h > b.doorMaxZ) {
+			if !r.RelaxedLayout && (c.LoadingMode == "" || c.LoadingMode == "DOOR") && (w > b.doorMaxW || h > b.doorMaxZ) {
 				continue
 			}
 			dimKey := [3]int{l, w, h}

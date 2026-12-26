@@ -27,14 +27,23 @@ func maxSpanWidthInRange(spans []laneSpan, x1, x2 int) int {
 	return maxW
 }
 
-// reservedFullWidthBlock 表示预留在箱门端的整宽单型号规则大块（宽度利用率 >= 92%）。
+// fwLane 描述整宽块内沿 Y 方向的一组同朝向列道（单向整宽块含 1 条列道，0°/90° 混向整宽超块含 2 条列道）。
+type fwLane struct {
+	orient orientCandidate
+	cols   int
+	rows   int // 单个重复单元沿 X 的排数（单向块为 1，混向超块按纵深齐平配比取值 1..6）
+	startY int
+}
+
+// reservedFullWidthBlock 表示预留在箱门端的整宽单型号规则大块（支持单向整宽或 0°/90° 混向整宽超块）。
 type reservedFullWidthBlock struct {
-	groupID int
-	orient  orientCandidate
-	cols    int
-	layers  int
-	rows    int
-	depthMm int
+	groupID   int
+	layers    int
+	reps      int
+	unitDepth int
+	depthMm   int
+	lanes     []fwLane
+	isMixed   bool
 }
 
 // dualLanePolicy 控制双车道（左贴左壁 + 右贴右壁）+ 箱门端整宽规则块 + 顶层以小换大的通用参数。
@@ -48,6 +57,121 @@ type dualLanePolicy struct {
 	leftTargetMaxW   int  // 左车道宽度引导上限（0 表示自动按容器宽 45% 估算）
 	leftOrderMode    int  // 0: 适中宽度+多柱优先, 1: 窄宽+高件数密度优先, 2: 总量降序优先
 	rightPreferExact bool // 右车道优先宽利用率最高组合（含 2 槽位互补如 620+760）
+	allowAsymLeft    bool // 允许左车道突破 50% 宽度上限（最高至 82%），支持大件+窄件非对称配宽
+	allowShortLeft   bool // 允许短柱（如 2 层大件）在左车道低惩罚优先落位
+}
+
+// findBestMixedOrientFWBlock 为同一几何组枚举 0°/90° 混向整宽超块（a*W_a + b*W_b <= availW，宽利用率>=90% 且纵深齐平）。
+func findBestMixedOrientFWBlock(
+	g *geometryGroup,
+	availW, availH, availLTotal int,
+	preferCount bool,
+) (reservedFullWidthBlock, float64, float64, bool) {
+	if g == nil || g.totalRem <= 0 || len(g.sample.Orientations) < 2 {
+		return reservedFullWidthBlock{}, 0, 0, false
+	}
+	var bestBlk reservedFullWidthBlock
+	bestScore := -1.0
+	bestWUtil := 0.0
+	found := false
+
+	orients := g.sample.Orientations
+	for i := 0; i < len(orients); i++ {
+		oA := orients[i]
+		if oA.L <= 0 || oA.W <= 0 || oA.H <= 0 || oA.W > availW || oA.H > availH || oA.L > availLTotal {
+			continue
+		}
+		for j := i + 1; j < len(orients); j++ {
+			oB := orients[j]
+			if oB.L <= 0 || oB.W <= 0 || oB.H <= 0 || oB.W > availW || oB.H > availH || oB.L > availLTotal {
+				continue
+			}
+			// 混向整宽超块要求同高度（水平 0°/90° 旋转）且宽度不同
+			if oA.H != oB.H || oA.W == oB.W {
+				continue
+			}
+			mlA := computeSafeVerticalLayers(g.sample, oA, availH, g.totalRem)
+			mlB := computeSafeVerticalLayers(g.sample, oB, availH, g.totalRem)
+			ml := minInt(mlA, mlB)
+			if ml < 2 {
+				continue
+			}
+			maxCA := (availW - oB.W) / oA.W
+			for cA := 1; cA <= maxCA; cA++ {
+				remW := availW - cA*oA.W
+				cB := remW / oB.W
+				if cB < 1 {
+					continue
+				}
+				usedW := cA*oA.W + cB*oB.W
+				wUtil := float64(usedW) / float64(availW)
+				if wUtil < 0.90 {
+					continue
+				}
+				// 枚举小排数对 (rA, rB) 使两段纵深高度齐平，形成规整矩形超块
+				for rA := 1; rA <= 6; rA++ {
+					dA := rA * oA.L
+					if dA > availLTotal {
+						break
+					}
+					for rB := 1; rB <= 6; rB++ {
+						dB := rB * oB.L
+						if dB > availLTotal {
+							break
+						}
+						unitDepth := maxInt(dA, dB)
+						depthMatch := float64(minInt(dA, dB)) / float64(maxInt(1, unitDepth))
+						if depthMatch < 0.88 {
+							continue
+						}
+						unitItems := (cA*rA + cB*rB) * ml
+						if unitItems <= 0 || g.totalRem < unitItems {
+							continue
+						}
+						reps := minInt(g.totalRem/unitItems, availLTotal/unitDepth)
+						if reps < 1 {
+							continue
+						}
+						coverage := float64(reps*unitItems) / float64(g.totalRem)
+						if coverage < 0.55 {
+							continue
+						}
+						// 实际二维面积利用率 = 总底面积 / (availW * unitDepth)
+						areaUtil := float64(cA*rA*oA.L*oA.W+cB*rB*oB.L*oB.W) / float64(maxInt(1, availW*unitDepth))
+						hUtil := float64(ml*oA.H) / float64(availH)
+						sc := areaUtil*0.48 + hUtil*0.28 + coverage*0.20 + depthMatch*0.10
+						if preferCount {
+							cntDens := float64(ml) * 300000.0 / float64(maxInt64(1, int64(oA.L)*int64(oA.W)))
+							sc += 0.28 * math.Min(1.5, cntDens)
+						}
+						if g.sample.Priority == model.PriorityMust {
+							sc += 2.0
+						}
+						// 在利用率相近时优先更紧凑的重复单元（留给其他货物更多灵活空间）
+						sc -= 0.015 * float64(unitDepth) / float64(maxInt(1, availLTotal))
+						if !found || sc > bestScore {
+							found = true
+							bestScore = sc
+							bestWUtil = wUtil
+							bestBlk = reservedFullWidthBlock{
+								groupID:   g.id,
+								layers:    ml,
+								reps:      reps,
+								unitDepth: unitDepth,
+								depthMm:   reps * unitDepth,
+								lanes: []fwLane{
+									{orient: oA, cols: cA, rows: rA, startY: 0},
+									{orient: oB, cols: cB, rows: rB, startY: cA * oA.W},
+								},
+								isMixed: true,
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return bestBlk, bestScore, bestWUtil, found
 }
 
 // buildDualLanePolicies 基于箱体有效宽与几何组分布动态生成一组通用双车道策略（零案例硬编码）。
@@ -88,7 +212,7 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 		}
 	}
 
-	// 从当前订单几何组自然提取合理的左车道目标宽分界（控制在箱宽的 30% ~ 50%）
+	// 从当前订单几何组自然提取合理的左车道目标宽分界（常规：箱宽的 30% ~ 50%）
 	minLeft := int(float64(availW) * 0.30)
 	maxLeft := int(float64(availW) * 0.50)
 	candWidths := make([]int, 0, 8)
@@ -117,7 +241,60 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 		candWidths = candWidths[:4]
 	}
 
-	policies := make([]dualLanePolicy, 0, 24)
+	// 识别非对称大件左车道目标宽（50% < w <= 82%），仅当与箱内其他组/朝向可互补达到 >= 91% 箱宽时启用
+	asymMaxLeft := int(float64(availW) * 0.82)
+	asymWidths := make([]int, 0, 4)
+	addAsymW := func(w int) {
+		if w <= maxLeft || w > asymMaxLeft {
+			return
+		}
+		remRW := availW - w
+		bestComb := 0.0
+		for _, g2 := range groups {
+			if g2.totalRem <= 0 {
+				continue
+			}
+			for _, o2 := range g2.sample.Orientations {
+				if o2.W <= 0 || o2.W > remRW || o2.H > availH {
+					continue
+				}
+				c2 := remRW / o2.W
+				if c2 < 1 {
+					continue
+				}
+				u := float64(w+c2*o2.W) / float64(availW)
+				if u > bestComb {
+					bestComb = u
+				}
+			}
+		}
+		if bestComb < 0.91 {
+			return
+		}
+		for _, e := range asymWidths {
+			if absInt(e-w) <= 30 {
+				return
+			}
+		}
+		asymWidths = append(asymWidths, w)
+	}
+	for _, g := range groups {
+		if g.totalRem <= 0 {
+			continue
+		}
+		for _, o := range g.sample.Orientations {
+			addAsymW(o.W)
+			if o.W*2 <= asymMaxLeft && g.totalRem >= 2 {
+				addAsymW(o.W * 2)
+			}
+		}
+	}
+	sort.Ints(asymWidths)
+	if len(asymWidths) > 3 {
+		asymWidths = asymWidths[:3]
+	}
+
+	policies := make([]dualLanePolicy, 0, 32)
 	for _, lw := range candWidths {
 		policies = append(policies,
 			dualLanePolicy{
@@ -160,6 +337,49 @@ func buildDualLanePolicies(groups []*geometryGroup, bounds effectiveBounds) []du
 				leftTargetMaxW:   lw,
 				leftOrderMode:    0,
 				rightPreferExact: true,
+			},
+		)
+	}
+
+	// 追加非对称宽配对策略（如 1260+1000、1280+970、1820+505 等大跨度异型配宽）
+	for _, alw := range asymWidths {
+		policies = append(policies,
+			dualLanePolicy{
+				name:             "dual_asym_vol",
+				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
+				preferCount:      false,
+				enableTopSwap:    true,
+				leftTargetMaxW:   alw,
+				leftOrderMode:    0,
+				rightPreferExact: true,
+				allowAsymLeft:    true,
+				allowShortLeft:   true,
+			},
+			dualLanePolicy{
+				name:             "dual_asym_cnt",
+				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
+				preferCount:      true,
+				enableTopSwap:    true,
+				leftTargetMaxW:   alw,
+				leftOrderMode:    0,
+				rightPreferExact: true,
+				allowAsymLeft:    true,
+				allowShortLeft:   true,
+			},
+			dualLanePolicy{
+				name:             "dual_asym_same",
+				reserveFWBlocks:  true,
+				trimFWGroupID:    -1,
+				preferCount:      false,
+				sameModelOnly:    true,
+				enableTopSwap:    false,
+				leftTargetMaxW:   alw,
+				leftOrderMode:    0,
+				rightPreferExact: true,
+				allowAsymLeft:    true,
+				allowShortLeft:   false,
 			},
 		)
 	}
@@ -249,13 +469,10 @@ func decodeDualLaneSingleContainer(
 
 	if pol.reserveFWBlocks {
 		type fwCand struct {
-			g      *geometryGroup
-			o      orientCandidate
-			cols   int
-			layers int
-			rows   int
-			depth  int
-			score  float64
+			g        *geometryGroup
+			blk      reservedFullWidthBlock
+			itemCnt  int
+			score    float64
 		}
 		fwCands := make([]fwCand, 0, len(groups))
 		for _, g := range groups {
@@ -263,6 +480,7 @@ func decodeDualLaneSingleContainer(
 				continue
 			}
 			var bestO *fwCand
+			bestSingleWUtil := 0.0
 			for _, o := range g.sample.Orientations {
 				if o.W <= 0 || o.L <= 0 || o.H <= 0 || o.W > availW || o.H > availH {
 					continue
@@ -272,6 +490,9 @@ func decodeDualLaneSingleContainer(
 					continue
 				}
 				wUtil := float64(cols*o.W) / float64(availW)
+				if wUtil > bestSingleWUtil {
+					bestSingleWUtil = wUtil
+				}
 				if wUtil < 0.92 {
 					continue
 				}
@@ -303,9 +524,32 @@ func decodeDualLaneSingleContainer(
 					sc += 2.0
 				}
 				if bestO == nil || sc > bestO.score {
-					bestO = &fwCand{g: g, o: o, cols: cols, layers: ml, rows: rows, depth: rows * o.L, score: sc}
+					blk := reservedFullWidthBlock{
+						groupID:   g.id,
+						layers:    ml,
+						reps:      rows,
+						unitDepth: o.L,
+						depthMm:   rows * o.L,
+						lanes:     []fwLane{{orient: o, cols: cols, rows: 1, startY: 0}},
+						isMixed:   false,
+					}
+					bestO = &fwCand{g: g, blk: blk, itemCnt: rows * perRow, score: sc}
 				}
 			}
+
+			// 同型号 0°/90° 混向整宽超块（如 3×515+1×675=2220mm、2×640+1×1040=2320mm、3×485+2×430=2315mm）
+			if mixBlk, mixSc, mixWUtil, ok := findBestMixedOrientFWBlock(g, availW, availH, availLTotal, pol.preferCount); ok {
+				if mixWUtil >= 0.92 || mixWUtil > bestSingleWUtil+0.03 {
+					unitItems := 0
+					for _, ln := range mixBlk.lanes {
+						unitItems += ln.cols * ln.rows * mixBlk.layers
+					}
+					if bestO == nil || mixSc > bestO.score+0.02 {
+						bestO = &fwCand{g: g, blk: mixBlk, itemCnt: mixBlk.reps * unitItems, score: mixSc}
+					}
+				}
+			}
+
 			if bestO != nil {
 				fwCands = append(fwCands, *bestO)
 			}
@@ -314,22 +558,29 @@ func decodeDualLaneSingleContainer(
 			if absFloat(fwCands[i].score-fwCands[j].score) > 1e-6 {
 				return fwCands[i].score > fwCands[j].score
 			}
-			return fwCands[i].rows*fwCands[i].cols*fwCands[i].layers > fwCands[j].rows*fwCands[j].cols*fwCands[j].layers
+			return fwCands[i].itemCnt > fwCands[j].itemCnt
 		})
 		for _, fc := range fwCands {
-			if reservedDepth+fc.depth > availLTotal {
+			remL := availLTotal - reservedDepth
+			if remL < fc.blk.unitDepth {
 				continue
 			}
-			reservedBlocks = append(reservedBlocks, reservedFullWidthBlock{
-				groupID: fc.g.id,
-				orient:  fc.o,
-				cols:    fc.cols,
-				layers:  fc.layers,
-				rows:    fc.rows,
-				depthMm: fc.depth,
-			})
-			reservedQty[fc.g.id] += fc.rows * fc.cols * fc.layers
-			reservedDepth += fc.depth
+			blk := fc.blk
+			maxReps := remL / blk.unitDepth
+			if maxReps < blk.reps {
+				if maxReps < 1 {
+					continue
+				}
+				blk.reps = maxReps
+				blk.depthMm = blk.reps * blk.unitDepth
+			}
+			unitItems := 0
+			for _, ln := range blk.lanes {
+				unitItems += ln.cols * ln.rows * blk.layers
+			}
+			reservedBlocks = append(reservedBlocks, blk)
+			reservedQty[fc.g.id] += blk.reps * unitItems
+			reservedDepth += blk.depthMm
 		}
 	}
 
@@ -338,8 +589,11 @@ func decodeDualLaneSingleContainer(
 	if leftTargetW <= 0 {
 		leftTargetW = int(float64(availW) * 0.45)
 	}
-	// 左车道允许在略宽于目标宽（+120mm，例如 920->1020）的范围内自然切换，只要右车道仍留有足够空间
+	// 左车道常规限制在 50% 以内；启用非对称配宽时放宽至 84%（支持 1260+1000、1280+970、1820+505 等大件+窄件配对）
 	leftHardMaxW := minInt(int(float64(availW)*0.50), leftTargetW+120)
+	if pol.allowAsymLeft {
+		leftHardMaxW = minInt(int(float64(availW)*0.84), maxInt(leftHardMaxW, leftTargetW+120))
+	}
 
 	// 2. 构建左车道（紧贴 minY，从 b.minX 推进至 dualMaxX）
 	leftSpans := make([]laneSpan, 0, 16)
@@ -454,10 +708,14 @@ func decodeDualLaneSingleContainer(
 						if rv*perRow >= remStock {
 							clearBonus = 0.16
 						}
-						// 若短柱未封顶，在左车道适度降权，把短柱留给右车道形成平整大顶面
+						// 若短柱未封顶，在左车道适度降权，把短柱留给右车道形成平整大顶面（非对称大件模式降低惩罚）
 						shortPenalty := 0.0
 						if g.isShort {
-							shortPenalty = 0.35
+							if pol.allowShortLeft {
+								shortPenalty = 0.08
+							} else {
+								shortPenalty = 0.35
+							}
 						}
 
 						sc := 0.30*comp +
@@ -821,53 +1079,65 @@ func decodeDualLaneSingleContainer(
 		rightCurX = segMaxX
 	}
 
-	// 4. 在箱门端（紧接左右车道前沿 max(leftCurX, rightCurX)）依次放入预留的整宽规则大块
+	// 4. 在箱门端（紧接左右车道前沿 max(leftCurX, rightCurX)）依次放入预留的整宽规则大块（支持单向与 0°/90° 混向超块）
 	fwCurX := maxInt(leftCurX, rightCurX)
 	for _, blk := range reservedBlocks {
 		g := groups[blk.groupID]
-		if g.totalRem <= 0 || fwCurX+blk.orient.L > b.maxX {
+		if g.totalRem <= 0 || blk.unitDepth <= 0 || fwCurX+blk.unitDepth > b.maxX {
 			continue
 		}
-		maxRowsFit := (b.maxX - fwCurX) / blk.orient.L
-		rows := minInt(blk.rows, maxRowsFit)
-		segMaxX := fwCurX
-		for ix := 0; ix < rows && g.totalRem > 0; ix++ {
-			px := fwCurX + ix*blk.orient.L
-			for iy := 0; iy < blk.cols && g.totalRem > 0; iy++ {
-				py := b.minY + iy*blk.orient.W
-				needL := minInt(blk.layers, g.totalRem)
-				var colItems []expandedItem
-				if pol.sameModelOnly {
-					colItems = g.peekColumnSameCode(needL)
-				} else {
-					colItems = g.peekColumn(needL)
-				}
-				if len(colItems) == 0 {
-					break
-				}
-				placedInCol := 0
-				for iz, it := range colItems {
-					pz := b.minZ + iz*blk.orient.H
-					if !st.canPlaceAt(it, blk.orient, px, py, pz) {
+		maxRepsFit := (b.maxX - fwCurX) / blk.unitDepth
+		reps := minInt(blk.reps, maxRepsFit)
+		for rep := 0; rep < reps && g.totalRem > 0; rep++ {
+			repStartX := fwCurX
+			repMaxX := fwCurX
+			for _, ln := range blk.lanes {
+				for ix := 0; ix < ln.rows && g.totalRem > 0; ix++ {
+					px := repStartX + ix*ln.orient.L
+					if px+ln.orient.L > b.maxX {
 						break
 					}
-					st.commitPlace(it, blk.orient, px, py, pz)
-					placedInCol++
-				}
-				if placedInCol > 0 {
-					if pol.sameModelOnly {
-						_ = g.takeColumnSameCode(placedInCol)
-					} else {
-						_ = g.takeColumn(placedInCol)
-					}
-					if px+blk.orient.L > segMaxX {
-						segMaxX = px + blk.orient.L
+					for iy := 0; iy < ln.cols && g.totalRem > 0; iy++ {
+						py := b.minY + ln.startY + iy*ln.orient.W
+						if py+ln.orient.W > b.maxY {
+							break
+						}
+						needL := minInt(blk.layers, g.totalRem)
+						var colItems []expandedItem
+						if pol.sameModelOnly {
+							colItems = g.peekColumnSameCode(needL)
+						} else {
+							colItems = g.peekColumn(needL)
+						}
+						if len(colItems) == 0 {
+							break
+						}
+						placedInCol := 0
+						for iz, it := range colItems {
+							pz := b.minZ + iz*ln.orient.H
+							if !st.canPlaceAt(it, ln.orient, px, py, pz) {
+								break
+							}
+							st.commitPlace(it, ln.orient, px, py, pz)
+							placedInCol++
+						}
+						if placedInCol > 0 {
+							if pol.sameModelOnly {
+								_ = g.takeColumnSameCode(placedInCol)
+							} else {
+								_ = g.takeColumn(placedInCol)
+							}
+							if px+ln.orient.L > repMaxX {
+								repMaxX = px + ln.orient.L
+							}
+						}
 					}
 				}
 			}
-		}
-		if segMaxX > fwCurX {
-			fwCurX = segMaxX
+			if repMaxX <= fwCurX {
+				break
+			}
+			fwCurX = repMaxX
 		}
 	}
 

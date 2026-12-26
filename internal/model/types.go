@@ -191,6 +191,7 @@ type RuleConfig struct {
 	TopMustBeRaised      bool        `json:"topMustBeRaised"`
 	StrictWeightRequired bool        `json:"strictWeightRequired"`
 	AllowLiftInsideDoor  bool        `json:"allowLiftInsideDoor"` // 允许单件过门后在箱内举升/平移，按箱体内高/内宽堆叠
+	RelaxedLayout        bool        `json:"relaxedLayout,omitempty"` // 自由极限参考模式：仅保留箱内边界/不重叠/朝向/数量/载重与最低支撑(>=30%)，忽略装入顺序/门高/严格物理硬约束（降级为提示）
 	MaxItemsPerStep      int         `json:"maxItemsPerStep"`
 	CogLimit             COGLimit    `json:"cogLimit"`
 	ClearanceMm          ClearanceMm `json:"clearanceMm"`

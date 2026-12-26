@@ -110,6 +110,7 @@ export function validatePlanTS(
     topMustBeRaised: rawRules.topMustBeRaised ?? false,
     strictWeightRequired: rawRules.strictWeightRequired ?? false,
     allowLiftInsideDoor: rawRules.allowLiftInsideDoor ?? false,
+    relaxedLayout: rawRules.relaxedLayout ?? false,
     maxItemsPerStep: rawRules.maxItemsPerStep ?? 12,
     cogLimit: rawRules.cogLimit ?? { x: 0.1, y: 0.05 },
     clearanceMm: rawRules.clearanceMm ?? { rear: 0, left: 0, right: 0, top: 0, door: 0 },
@@ -120,6 +121,12 @@ export function validatePlanTS(
     issues.push({ code, level: 'ERROR', itemIds, message });
   const addWarn = (code: string, itemIds: string[], message: string) =>
     issues.push({ code, level: 'WARNING', itemIds, message });
+  const addPhys = (code: string, itemIds: string[], message: string) =>
+    rules.relaxedLayout ? addWarn(code, itemIds, message) : addErr(code, itemIds, message);
+  const relaxedBridgeIds: string[] = [];
+  const relaxedBlockedIds: string[] = [];
+  const relaxedDoorIds: string[] = [];
+  const relaxedLateSupIds: string[] = [];
 
   const n = placements.length;
   const tol = Math.max(0, rules.toleranceMm);
@@ -204,10 +211,12 @@ export function validatePlanTS(
     const ratio = unionRectArea(edges.map((e) => e.rect)) / (a.l * a.w);
     if (ratio + 1e-9 < rules.minSupportRatio) {
       addErr('E03', [a.id], `货物 ${a.id} 支撑率不足`);
+    } else if (rules.relaxedLayout && ratio + 1e-9 < 0.75) {
+      relaxedBridgeIds.push(a.id);
     }
     if (a.levelTag === 'BOTTOM') {
       const bad = edges.filter((e) => placements[e.idx].levelTag !== 'BOTTOM');
-      if (bad.length > 0) addErr('E05', [a.id], `BOTTOM 货物 ${a.id} 下方存在非 BOTTOM 支撑`);
+      if (bad.length > 0) addPhys('E05', [a.id], `BOTTOM 货物 ${a.id} 下方存在非 BOTTOM 支撑`);
     }
     if (rules.requireCogInSupport && edges.length > 0) {
       const pts: [number, number][] = edges.flatMap((e) => [
@@ -218,12 +227,15 @@ export function validatePlanTS(
       ]);
       const hull = convexHull(pts);
       if (!pointInConvexPolygon([a.x + a.l / 2, a.y + a.w / 2], hull)) {
-        addErr('E10', [a.id], `货物 ${a.id} 重心投影位于支撑凸包之外`);
+        addPhys('E10', [a.id], `货物 ${a.id} 重心投影位于支撑凸包之外`);
       }
     }
     if (a.seq > 0) {
       const late = edges.filter((e) => placements[e.idx].seq >= a.seq);
-      if (late.length > 0) addErr('E12', [a.id], `货物 ${a.id} 装入时支撑物尚未就位`);
+      if (late.length > 0) {
+        if (rules.relaxedLayout) relaxedLateSupIds.push(a.id);
+        else addErr('E12', [a.id], `货物 ${a.id} 装入时支撑物尚未就位`);
+      }
     }
   }
 
@@ -239,7 +251,7 @@ export function validatePlanTS(
         overlap1D(a.x, a.x + a.l, b.x, b.x + b.l) > 0 &&
         overlap1D(a.y, a.y + a.w, b.y, b.y + b.w) > 0
       ) {
-        addErr('E04', [a.id, b.id], `TOP 货物 ${a.id} 上方存在货物 ${b.id}`);
+        addPhys('E04', [a.id, b.id], `TOP 货物 ${a.id} 上方存在货物 ${b.id}`);
       }
     }
   }
@@ -262,7 +274,7 @@ export function validatePlanTS(
   for (let i = 0; i < n; i++) {
     const p = placements[i];
     if (p.maxLoadKg != null && loadOnKg[i] > p.maxLoadKg + 1e-6) {
-      addErr('E07', [p.id], `货物 ${p.id} 累计承压超限`);
+      addPhys('E07', [p.id], `货物 ${p.id} 累计承压超限`);
     }
   }
 
@@ -278,6 +290,10 @@ export function validatePlanTS(
         overlap1D(a.y, a.y + a.w, b.y, b.y + b.w) > 0 &&
         overlap1D(a.z, a.z + a.h, b.z, b.z + b.h) > 0
       ) {
+        if (rules.relaxedLayout) {
+          relaxedBlockedIds.push(a.id);
+          break;
+        }
         addErr('E08', [a.id, b.id], `货物 ${a.id} 路径被 ${b.id} 阻挡`);
       }
     }
@@ -288,7 +304,16 @@ export function validatePlanTS(
     const effDoorW = container.doorWidthMm - 2 * rules.clearanceMm.door;
     const effDoorH = container.doorHeightMm - rules.clearanceMm.door;
     for (const p of placements) {
-      if (rules.allowLiftInsideDoor) {
+      if (rules.relaxedLayout) {
+        if (
+          2 * p.y < container.widthMm - effDoorW ||
+          2 * (p.y + p.w) > container.widthMm + effDoorW ||
+          p.z < 0 ||
+          p.z + p.h > effDoorH
+        ) {
+          relaxedDoorIds.push(p.id);
+        }
+      } else if (rules.allowLiftInsideDoor) {
         if (p.w > effDoorW || p.h > effDoorH || p.z < 0) {
           addErr('E09', [p.id], `货物 ${p.id} 单件尺寸无法通过门口`);
         }
@@ -303,16 +328,31 @@ export function validatePlanTS(
     }
   }
 
+  if (rules.relaxedLayout) {
+    if (relaxedDoorIds.length > 0) {
+      addWarn('E09', relaxedDoorIds, `自由参考模式：${relaxedDoorIds.length} 件货物超出直线箱门净空，需箱内举升/侧移装入`);
+    }
+    if (relaxedBridgeIds.length > 0) {
+      addWarn('W07', relaxedBridgeIds, `自由参考模式：${relaxedBridgeIds.length} 件货物采用跨列搭接（支撑率 30%~75%），现场请注意垫板/加固`);
+    }
+    if (relaxedBlockedIds.length > 0) {
+      addWarn('E08', relaxedBlockedIds, `自由参考模式：${relaxedBlockedIds.length} 件货物未限制直线推入顺序`);
+    }
+    if (relaxedLateSupIds.length > 0) {
+      addWarn('E12', relaxedLateSupIds, `自由参考模式：${relaxedLateSupIds.length} 件货物参考序号与支撑顺序存在交叉`);
+    }
+  }
+
   // E14 seq/step
   if (n > 0) {
     const bySeq = [...placements].sort((a, b) => a.seq - b.seq);
     if (bySeq.some((p, i) => p.seq !== i + 1)) {
-      addErr('E14', [], 'seq 不连续');
+      addPhys('E14', [], 'seq 不连续');
     }
     let prevStep = 0;
     for (const p of bySeq) {
       if (p.step < 1 || p.step < prevStep || p.step > prevStep + 1) {
-        addErr('E14', [], 'step 不连续或倒退');
+        addPhys('E14', [], 'step 不连续或倒退');
         break;
       }
       prevStep = p.step;

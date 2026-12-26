@@ -1758,12 +1758,12 @@ export function WorkbenchView({ isActive = true }: { isActive?: boolean }) {
         </div>
       )}
 
-      {/* 同批次多策略对比快捷切换条（极限利用率 / 平衡推荐 / 同型号堆叠优先） */}
+      {/* 同批次多策略对比快捷切换条（极限利用率 / 平衡推荐 / 同型号堆叠优先 / 自由极限参考） */}
       {(() => {
         if (!currentSolution) return null;
         const batchSols = currentSolution.taskId
           ? solutions.filter((s) => s.taskId === currentSolution.taskId)
-          : solutions.filter((s) => currentOrder && s.orderRevision === currentOrder.revision).slice(0, 4);
+          : solutions.filter((s) => currentOrder && s.orderRevision === currentOrder.revision).slice(0, 5);
         if (batchSols.length < 2) return null;
         return (
           <div className="px-3 py-1.5 ind-subtle border-b ind-border flex items-center gap-2 text-xs shrink-0 overflow-x-auto">
@@ -1771,6 +1771,8 @@ export function WorkbenchView({ isActive = true }: { isActive?: boolean }) {
             {batchSols.map((s) => {
               const active = s.id === currentSolution.id;
               const shortLabel = s.name.replace(/^方案\s*#\d+\s*·\s*/, '');
+              const isRelaxed =
+                Boolean(s.plans?.[0]?.rules?.relaxedLayout) || shortLabel.includes('自由极限参考');
               return (
                 <button
                   key={s.id}
@@ -1785,11 +1787,20 @@ export function WorkbenchView({ isActive = true }: { isActive?: boolean }) {
                   }}
                   className={`h-7 px-2.5 rounded border flex items-center gap-1.5 shrink-0 cursor-pointer tabular-nums transition ${
                     active
-                      ? 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff] font-semibold'
-                      : 'ind-border ind-panel hover:border-[#1677ff]'
+                      ? isRelaxed
+                        ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-semibold'
+                        : 'border-[#1677ff] bg-[var(--color-selected-bg)] text-[#1677ff] font-semibold'
+                      : isRelaxed
+                        ? 'border-amber-500/40 ind-panel hover:border-amber-500'
+                        : 'ind-border ind-panel hover:border-[#1677ff]'
                   }`}
                   title={`切换到方案 #${s.id}：${s.name}`}
                 >
+                  {isRelaxed && (
+                    <span className="px-1 py-0.2 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                      参考
+                    </span>
+                  )}
                   <span>{shortLabel}</span>
                   <span className="opacity-80">
                     {(s.totalUtilization * 100).toFixed(1)}% · {s.totalPlaced}件
@@ -1801,6 +1812,17 @@ export function WorkbenchView({ isActive = true }: { isActive?: boolean }) {
           </div>
         );
       })()}
+
+      {(currentPlan?.rules?.relaxedLayout ||
+        currentSolution?.plans?.[0]?.rules?.relaxedLayout ||
+        currentSolution?.name?.includes('自由极限参考')) && (
+        <div className="px-3 py-1.5 bg-amber-500/10 border-b border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2 shrink-0">
+          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 font-semibold shrink-0">自由极限参考</span>
+          <span>
+            本方案已忽略直线装入顺序与箱门净空限制，允许跨列搭接（支撑率 ≥ 30%）并仅保留箱内边界/防穿模/数量守恒门禁；超门高或搭接件已在右侧校验提示中列出，现场请结合叉车与垫板执行。
+          </span>
+        </div>
+      )}
 
       {/* §4.3 中间三栏主区域：左侧面板 + 3D 视口 + 右侧面板 */}
       <div className="flex-1 min-h-0 flex overflow-hidden">

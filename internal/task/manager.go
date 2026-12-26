@@ -393,11 +393,17 @@ func (m *Manager) executeTask(tr *taskRuntime, slotIdx int) {
 		alt := alts[idx]
 		solName := fmt.Sprintf("求解方案 #%d (%s)", tr.id, tr.params.Objective)
 		if alt.StrategyLabel != "" && alt.StrategyLabel != tr.params.Objective {
-			if alt.HasVerticalStack {
+			if alt.Relaxed {
+				solName = fmt.Sprintf("方案 #%d · %s", tr.id, alt.StrategyLabel)
+			} else if alt.HasVerticalStack {
 				solName = fmt.Sprintf("方案 #%d · %s · 同型号%.0f%%", tr.id, alt.StrategyLabel, alt.SameModelStackRate*100)
 			} else {
 				solName = fmt.Sprintf("方案 #%d · %s", tr.id, alt.StrategyLabel)
 			}
+		}
+		altSnap := tr.snapshot
+		if alt.Rules != nil {
+			altSnap.Rules = *alt.Rules
 		}
 		saved, saveErr := m.store.SaveSolutionSet(
 			tr.orderID,
@@ -406,7 +412,7 @@ func (m *Manager) executeTask(tr *taskRuntime, slotIdx int) {
 			solName,
 			"SOLVER",
 			nil,
-			tr.snapshot,
+			altSnap,
 			&tr.params,
 			alt.Plans,
 			alt.Unplaced,

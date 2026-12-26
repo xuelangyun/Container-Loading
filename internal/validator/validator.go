@@ -70,6 +70,19 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			Details: details,
 		})
 	}
+	// 自由极限参考模式下，将非几何底线约束（E04/E05/E07/E08/E09/E10/E12/E14）降级为 WARNING，
+	// 仍完整保留风险记录，但仅以 E01/E02/E03(>=minSupportRatio)/E06/E11/E13 作为硬门禁。
+	addPhys := func(code string, ids []string, msg string, details map[string]any) {
+		if rules.RelaxedLayout {
+			addWarn(code, ids, msg, details)
+			return
+		}
+		addErr(code, ids, msg, details)
+	}
+	var relaxedBridgeIDs []string
+	var relaxedBlockedIDs []string
+	var relaxedDoorIDs []string
+	var relaxedLateSupIDs []string
 
 	tol := rules.ToleranceMm
 	if tol < 0 {
@@ -212,6 +225,8 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			addErr("E03", []string{a.ID}, fmt.Sprintf("货物 %s 支撑率 %.2f%% 低于要求 %.2f%%", a.ID, ratio*100, rules.MinSupportRatio*100), map[string]any{
 				"supportRatio": ratio, "minSupportRatio": rules.MinSupportRatio,
 			})
+		} else if rules.RelaxedLayout && ratio+1e-9 < 0.75 {
+			relaxedBridgeIDs = append(relaxedBridgeIDs, a.ID)
 		}
 
 		// E05: BOTTOM 只能由地面或 BOTTOM 支撑
@@ -223,7 +238,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 				}
 			}
 			if len(badSup) > 0 {
-				addErr("E05", append([]string{a.ID}, badSup...), fmt.Sprintf("BOTTOM 货物 %s 下方存在非 BOTTOM 支撑物", a.ID), nil)
+				addPhys("E05", append([]string{a.ID}, badSup...), fmt.Sprintf("BOTTOM 货物 %s 下方存在非 BOTTOM 支撑物", a.ID), nil)
 			}
 		}
 
@@ -241,7 +256,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			hull := convexHull(pts)
 			center := pt2{float64(a.X) + float64(a.L)/2.0, float64(a.Y) + float64(a.W)/2.0}
 			if !pointInConvexPolygon(center, hull) {
-				addErr("E10", []string{a.ID}, fmt.Sprintf("货物 %s 底面中心位于支撑凸包之外", a.ID), nil)
+				addPhys("E10", []string{a.ID}, fmt.Sprintf("货物 %s 底面中心位于支撑凸包之外", a.ID), nil)
 			}
 		}
 
@@ -255,7 +270,11 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 				}
 			}
 			if len(lateSup) > 0 {
-				addErr("E12", append([]string{a.ID}, lateSup...), fmt.Sprintf("货物 %s 装入时下方支撑物尚未就位", a.ID), nil)
+				if rules.RelaxedLayout {
+					relaxedLateSupIDs = append(relaxedLateSupIDs, a.ID)
+				} else {
+					addErr("E12", append([]string{a.ID}, lateSup...), fmt.Sprintf("货物 %s 装入时下方支撑物尚未就位", a.ID), nil)
+				}
 			}
 		}
 	}
@@ -267,7 +286,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			continue
 		}
 		if rules.TopMustBeRaised && a.Z == 0 {
-			addErr("E04", []string{a.ID}, fmt.Sprintf("规则要求 TOP 货物 %s 不得置于地面", a.ID), nil)
+			addPhys("E04", []string{a.ID}, fmt.Sprintf("规则要求 TOP 货物 %s 不得置于地面", a.ID), nil)
 		}
 		for j := range ps {
 			if i == j {
@@ -277,7 +296,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			if b.Z >= a.Z+a.H-tol &&
 				overlap1D(a.X, a.X+a.L, b.X, b.X+b.L) > 0 &&
 				overlap1D(a.Y, a.Y+a.W, b.Y, b.Y+b.W) > 0 {
-				addErr("E04", []string{a.ID, b.ID}, fmt.Sprintf("TOP 货物 %s 上方存在货物 %s", a.ID, b.ID), nil)
+				addPhys("E04", []string{a.ID, b.ID}, fmt.Sprintf("TOP 货物 %s 上方存在货物 %s", a.ID, b.ID), nil)
 			}
 		}
 	}
@@ -321,7 +340,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 	for i := range ps {
 		p := ps[i]
 		if p.MaxLoadG != nil && loadOnG[i] > float64(*p.MaxLoadG)+1e-6 {
-			addErr("E07", []string{p.ID}, fmt.Sprintf("货物 %s 累计承压 %.2fkg 超过上限 %.2fkg", p.ID, loadOnG[i]/1000.0, float64(*p.MaxLoadG)/1000.0), map[string]any{
+			addPhys("E07", []string{p.ID}, fmt.Sprintf("货物 %s 累计承压 %.2fkg 超过上限 %.2fkg", p.ID, loadOnG[i]/1000.0, float64(*p.MaxLoadG)/1000.0), map[string]any{
 				"actualLoadKg": loadOnG[i] / 1000.0,
 				"maxLoadKg":    float64(*p.MaxLoadG) / 1000.0,
 			})
@@ -334,6 +353,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 		if a.Seq <= 0 {
 			continue
 		}
+		blocked := false
 		for j := range ps {
 			if i == j {
 				continue
@@ -346,8 +366,15 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			if overlap1D(a.X, container.LengthMm, b.X, b.X+b.L) > 0 &&
 				overlap1D(a.Y, a.Y+a.W, b.Y, b.Y+b.W) > 0 &&
 				overlap1D(a.Z, a.Z+a.H, b.Z, b.Z+b.H) > 0 {
+				if rules.RelaxedLayout {
+					blocked = true
+					break
+				}
 				addErr("E08", []string{a.ID, b.ID}, fmt.Sprintf("货物 %s 装入路径被先装货物 %s 阻挡", a.ID, b.ID), nil)
 			}
+		}
+		if blocked {
+			relaxedBlockedIDs = append(relaxedBlockedIDs, a.ID)
 		}
 	}
 
@@ -357,7 +384,14 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 		effDoorH := container.DoorHeightMm - rules.ClearanceMm.Door
 		for i := range ps {
 			p := ps[i]
-			if rules.AllowLiftInsideDoor {
+			if rules.RelaxedLayout {
+				if 2*p.Y < container.WidthMm-effDoorW ||
+					2*(p.Y+p.W) > container.WidthMm+effDoorW ||
+					p.Z < 0 ||
+					p.Z+p.H > effDoorH {
+					relaxedDoorIDs = append(relaxedDoorIDs, p.ID)
+				}
+			} else if rules.AllowLiftInsideDoor {
 				// 允许箱内举升（单件过门）：单件横截面需能通过有效门口，最终堆叠位置受 E01 箱体内高/内宽约束
 				if p.W > effDoorW || p.H > effDoorH || p.Z < 0 {
 					addErr("E09", []string{p.ID}, fmt.Sprintf("货物 %s 单件尺寸(%d×%dmm)无法通过集装箱门口开口(%d×%dmm)", p.ID, p.W, p.H, effDoorW, effDoorH), nil)
@@ -370,6 +404,21 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 					addErr("E09", []string{p.ID}, fmt.Sprintf("货物 %s 无法通过集装箱门口开口(%d×%dmm)", p.ID, effDoorW, effDoorH), nil)
 				}
 			}
+		}
+	}
+
+	if rules.RelaxedLayout {
+		if len(relaxedDoorIDs) > 0 {
+			addWarn("E09", relaxedDoorIDs, fmt.Sprintf("自由参考模式：%d 件货物超出直线箱门净空，需箱内举升/侧移装入", len(relaxedDoorIDs)), nil)
+		}
+		if len(relaxedBridgeIDs) > 0 {
+			addWarn("W07", relaxedBridgeIDs, fmt.Sprintf("自由参考模式：%d 件货物采用跨列搭接（支撑率 30%%~75%%），现场请注意垫板/加固", len(relaxedBridgeIDs)), nil)
+		}
+		if len(relaxedBlockedIDs) > 0 {
+			addWarn("E08", relaxedBlockedIDs, fmt.Sprintf("自由参考模式：%d 件货物未限制直线推入顺序，请按现场实际工装安排装入次序", len(relaxedBlockedIDs)), nil)
+		}
+		if len(relaxedLateSupIDs) > 0 {
+			addWarn("E12", relaxedLateSupIDs, fmt.Sprintf("自由参考模式：%d 件货物参考序号与支撑顺序存在交叉", len(relaxedLateSupIDs)), nil)
 		}
 	}
 
@@ -387,7 +436,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			}
 		}
 		if seqBad {
-			addErr("E14", nil, fmt.Sprintf("装载顺序 seq 不连续（应为 1..%d）", n), nil)
+			addPhys("E14", nil, fmt.Sprintf("装载顺序 seq 不连续（应为 1..%d）", n), nil)
 		}
 		stepBad := false
 		prevStep := 0
@@ -399,7 +448,7 @@ func ValidatePlan(container model.ContainerType, rules model.RuleConfig, placeme
 			prevStep = p.Step
 		}
 		if stepBad {
-			addErr("E14", nil, "装载步骤 step 不连续或存在倒退", nil)
+			addPhys("E14", nil, "装载步骤 step 不连续或存在倒退", nil)
 		}
 		maxStep = prevStep
 	}

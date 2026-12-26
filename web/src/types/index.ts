@@ -64,6 +64,7 @@ export interface RuleConfig {
   topMustBeRaised: boolean;
   strictWeightRequired: boolean;
   allowLiftInsideDoor?: boolean;
+  relaxedLayout?: boolean;
   maxItemsPerStep: number;
   cogLimit: { x: number; y: number };
   clearanceMm: { rear: number; left: number; right: number; top: number; door: number };

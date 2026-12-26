@@ -294,6 +294,35 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			}
 		}
 
+		// 2A-4. 主动降层复合混叠货柱（kA+kB，如 2×710+2×570=2560mm<=2585mm，在严格门高约束下同样可显著提升装入量）
+		if multiSKU && ctx.Err() == nil && (bestCand == nil || len(bestCand.unplaced) > 0) {
+			compPairs := findCompositePairs(refGroups, bounds, req.Rules)
+			for _, cp := range compPairs {
+				for _, extraR := range []int{0, 1, 2} {
+					if ctx.Err() != nil {
+						stopReason = "CANCELED"
+						break
+					}
+					if params.BudgetMode == "TIME" && time.Now().After(deadline) {
+						break
+					}
+					cand, ok := decodeCompositeStackMultiBox(ctx, req.Container, req.Rules, strategies[0], params.Objective, cp, extraR, false, params.MaxContainers, params.MaxItemsPerStep)
+					if !ok {
+						stopReason = "CANCELED"
+						break
+					}
+					evalCount++
+					recordCandidate(cand, 0, true, false)
+					if bestCand != nil && len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
+						break
+					}
+				}
+				if bestCand != nil && len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1 {
+					break
+				}
+			}
+		}
+
 		// 补充整宽组合直推候选（作为对照策略）
 		if bestCand == nil || !(len(bestCand.unplaced) == 0 && len(bestCand.plans) == 1) {
 			hybridProfiles := []PatternProfile{ProfileWidthBalanced, ProfileSingleModel, ProfileDepthFlush}
@@ -532,14 +561,23 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 	// 5. 独立 Validator 最终门禁校验（§35 / D23：主方案及所有备选方案均须独立通过校验，非法候选不得输出）
 	partial := stopReason == "CANCELED" || (stopReason == "TIME_LIMIT" && len(bestCand.unplaced) > 0)
 
-	validateAndBuildAlt := func(code, label string, cand *multiBoxCandidate) (*AlternativeSolution, error) {
+	validateAndBuildAltWithRules := func(
+		code, label string,
+		cand *multiBoxCandidate,
+		evalRules model.RuleConfig,
+		evalImpossible []model.UnplacedItem,
+		relaxed bool,
+	) (*AlternativeSolution, error) {
 		if cand == nil {
 			return nil, nil
 		}
 		cloned := cloneMultiBoxCandidate(*cand)
-		unplacedList := buildUnplacedSummary(impossible, cloned.unplaced, cloned.rejections, params.MaxContainers, len(cloned.plans), stopReason)
+		for i := range cloned.plans {
+			cloned.plans[i].Rules = evalRules
+		}
+		unplacedList := buildUnplacedSummary(evalImpossible, cloned.unplaced, cloned.rejections, params.MaxContainers, len(cloned.plans), stopReason)
 		setReport, planReports := validator.ValidateSolutionSet(
-			req.Container, req.Rules, req.Items, cloned.plans, unplacedList, partial, false,
+			req.Container, evalRules, req.Items, cloned.plans, unplacedList, partial, false,
 		)
 		if !setReport.Valid {
 			return nil, fmt.Errorf("求解结果未通过独立校验门禁（%d 个错误）", setReport.ErrorCount)
@@ -574,11 +612,18 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		if len(cloned.plans) > 0 && req.Container.VolumeMm3() > 0 {
 			totalUtil = float64(totalVol) / float64(int64(len(cloned.plans))*req.Container.VolumeMm3())
 		}
+		var rulesCopy *model.RuleConfig
+		if relaxed {
+			rc := evalRules
+			rulesCopy = &rc
+		}
 		return &AlternativeSolution{
 			StrategyCode:       code,
 			StrategyLabel:      label,
+			Relaxed:            relaxed,
+			Rules:              rulesCopy,
 			SameModelStackRate: cloned.metrics.sameModelStackRate,
-			HasVerticalStack:   hasVerticalStackContact(cloned.plans, req.Rules.ToleranceMm),
+			HasVerticalStack:   hasVerticalStackContact(cloned.plans, evalRules.ToleranceMm),
 			Plans:              cloned.plans,
 			Unplaced:           unplacedList,
 			Report:             setReport,
@@ -589,6 +634,9 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 			TotalWeightG:       totalWtG,
 			TotalValueMinor:    totalValM,
 		}, nil
+	}
+	validateAndBuildAlt := func(code, label string, cand *multiBoxCandidate) (*AlternativeSolution, error) {
+		return validateAndBuildAltWithRules(code, label, cand, req.Rules, impossible, req.Rules.RelaxedLayout)
 	}
 
 	primaryAlt, err := validateAndBuildAlt("MAX_UTIL", "极限利用率（允许混摞）", bestCand)
@@ -635,6 +683,64 @@ func Solve(ctx context.Context, req SolveRequest) (*SolveResult, error) {
 		tryAppendAlt("BALANCED", "平衡推荐（同型号为主）", bestBalanced)
 		if bestCount != nil && bestCount.metrics.placedCount > primaryAlt.TotalPlaced {
 			tryAppendAlt("MAX_COUNT", "件数优先（最多装入）", bestCount)
+		}
+	}
+
+	// 追加「自由极限参考（不限顺序/忽略门高/允许跨列搭接>=30%）」备选方案（同时评估体积最优与件数优先）：
+	// 仅当存在未装货物或多箱仍有压箱/提升空间，且自由参考方案确实比主方案装得更多或利用率高 >= 0.5% 时输出。
+	if !req.Rules.RelaxedLayout && ctx.Err() == nil && (primaryAlt.TotalUnplaced > 0 || (multiBox && len(primaryAlt.Plans) > 1)) {
+		freeBudget := 1600 * time.Millisecond
+		if params.BudgetMode == "TIME" {
+			rem := time.Until(deadline)
+			if rem > 500*time.Millisecond && rem < freeBudget {
+				freeBudget = rem
+			} else if rem <= 500*time.Millisecond {
+				freeBudget = 500 * time.Millisecond
+			}
+		}
+		freeVolCand, freeCntCand, relaxedRules, freeImpossible := solveFreeLayoutCandidate(ctx, req, baseSeed, freeBudget)
+		var addedFreeVol *AlternativeSolution
+		if freeVolCand != nil {
+			freeAlt, freeErr := validateAndBuildAltWithRules(
+				"FREE_LAYOUT",
+				"自由极限参考（不限顺序/忽略门高）",
+				freeVolCand,
+				relaxedRules,
+				freeImpossible,
+				true,
+			)
+			if freeErr == nil && freeAlt != nil {
+				betterCount := freeAlt.TotalPlaced > primaryAlt.TotalPlaced
+				betterUtil := freeAlt.TotalUtil > primaryAlt.TotalUtil+0.005
+				fewerBoxes := multiBox && freeAlt.TotalPlaced >= primaryAlt.TotalPlaced && len(freeAlt.Plans) < len(primaryAlt.Plans)
+				if betterCount || betterUtil || fewerBoxes {
+					alternatives = append(alternatives, *freeAlt)
+					addedFreeVol = freeAlt
+				}
+			}
+		}
+		if freeCntCand != nil {
+			freeCntAlt, freeErr := validateAndBuildAltWithRules(
+				"FREE_LAYOUT_COUNT",
+				"自由极限参考（件数优先）",
+				freeCntCand,
+				relaxedRules,
+				freeImpossible,
+				true,
+			)
+			if freeErr == nil && freeCntAlt != nil {
+				bestStrictCnt := primaryAlt.TotalPlaced
+				for _, exist := range alternatives {
+					if !exist.Relaxed && exist.TotalPlaced > bestStrictCnt {
+						bestStrictCnt = exist.TotalPlaced
+					}
+				}
+				moreThanVol := addedFreeVol == nil || freeCntAlt.TotalPlaced > addedFreeVol.TotalPlaced
+				moreThanStrict := freeCntAlt.TotalPlaced > bestStrictCnt
+				if moreThanVol && moreThanStrict {
+					alternatives = append(alternatives, *freeCntAlt)
+				}
+			}
 		}
 	}
 

@@ -89,7 +89,7 @@ function getEffectiveBounds(container: ContainerType, rules: RuleConfig) {
   let minY = cl.left;
   let maxY = container.widthMm - cl.right;
   let maxZ = container.heightMm - cl.top;
-  if (!rules.allowLiftInsideDoor) {
+  if (!rules.allowLiftInsideDoor && !rules.relaxedLayout) {
     if (doorMinY > minY) minY = doorMinY;
     if (doorMaxY < maxY) maxY = doorMaxY;
     if (effDoorH < maxZ) maxZ = effDoorH;

@@ -113,7 +113,7 @@ func (st *decodeState) canPlaceAt(it expandedItem, cand orientCandidate, x, y, z
 		st.lastReject = model.ReasonNoSpace
 		return false
 	}
-	if (st.container.LoadingMode == "" || st.container.LoadingMode == "DOOR") &&
+	if !st.rules.RelaxedLayout && (st.container.LoadingMode == "" || st.container.LoadingMode == "DOOR") &&
 		(cand.W > st.bounds.doorMaxW || cand.H > st.bounds.doorMaxZ) {
 		st.lastReject = model.ReasonNoSpace
 		return false
@@ -124,7 +124,7 @@ func (st *decodeState) canPlaceAt(it expandedItem, cand orientCandidate, x, y, z
 		return false
 	}
 	// E04: topMustBeRaised 规则
-	if it.LevelTag == model.LevelTop && st.rules.TopMustBeRaised && z == 0 {
+	if !st.rules.RelaxedLayout && it.LevelTag == model.LevelTop && st.rules.TopMustBeRaised && z == 0 {
 		st.lastReject = model.ReasonRuleConflict
 		return false
 	}
@@ -134,12 +134,12 @@ func (st *decodeState) canPlaceAt(it expandedItem, cand orientCandidate, x, y, z
 		return false
 	}
 	// E04: 严格 TOP（NO_CARGO_ABOVE）
-	if st.idx.ViolatesStrictTop(x, y, z, cand.L, cand.W, cand.H, it.LevelTag, st.rules.ToleranceMm) {
+	if !st.rules.RelaxedLayout && st.idx.ViolatesStrictTop(x, y, z, cand.L, cand.W, cand.H, it.LevelTag, st.rules.ToleranceMm) {
 		st.lastReject = model.ReasonRuleConflict
 		return false
 	}
 	// E08: 装载路径可达性（扫掠体 [x, L]）
-	if !st.idx.IsReachableFromDoor(x, y, z, cand.L, cand.W, cand.H, st.container.LengthMm) {
+	if !st.rules.RelaxedLayout && !st.idx.IsReachableFromDoor(x, y, z, cand.L, cand.W, cand.H, st.container.LengthMm) {
 		st.lastReject = model.ReasonUnreachable
 		return false
 	}
@@ -159,10 +159,14 @@ func (st *decodeState) canPlaceAt(it expandedItem, cand orientCandidate, x, y, z
 		}
 	}
 	// E07: 多层累计承压
-	deltas, ok := st.idx.tryPropagateLoad(it.WeightG, links)
-	if !ok {
-		st.lastReject = model.ReasonRuleConflict
-		return false
+	var deltas map[int]float64
+	if !st.rules.RelaxedLayout {
+		var loadOK bool
+		deltas, loadOK = st.idx.tryPropagateLoad(it.WeightG, links)
+		if !loadOK {
+			st.lastReject = model.ReasonRuleConflict
+			return false
+		}
 	}
 	st.pendingLinks = links
 	st.pendingLoad = deltas
@@ -563,8 +567,30 @@ func finalizeSingleBoxOutput(
 ) singleBoxDecodeOutput {
 	placements, stepCount, err := assignSeqAndSteps(st.idx.boxes, maxItemsPerStep, c.LengthMm, r.ToleranceMm)
 	if err != nil {
-		// 理论上逐步 E08/E12 构造不会成环；兜底按原放置顺序输出以交由独立校验器拦截
-		placements, stepCount, _ = assignSeqAndSteps(st.idx.boxes, maxItemsPerStep, 0, r.ToleranceMm)
+		// 自由参考模式允许忽略直推路径顺序，按由底到顶、由里到外生成自然参考序号
+		if r.RelaxedLayout {
+			sorted := make([]placedBox, len(st.idx.boxes))
+			copy(sorted, st.idx.boxes)
+			sort.SliceStable(sorted, func(i, j int) bool {
+				if sorted[i].z != sorted[j].z {
+					return sorted[i].z < sorted[j].z
+				}
+				if sorted[i].x != sorted[j].x {
+					return sorted[i].x < sorted[j].x
+				}
+				if sorted[i].y != sorted[j].y {
+					return sorted[i].y < sorted[j].y
+				}
+				if sorted[i].item.Code != sorted[j].item.Code {
+					return sorted[i].item.Code < sorted[j].item.Code
+				}
+				return sorted[i].item.ItemNo < sorted[j].item.ItemNo
+			})
+			placements, stepCount, _ = assignSeqAndSteps(sorted, maxItemsPerStep, 0, r.ToleranceMm)
+		} else {
+			// 理论上逐步 E08/E12 构造不会成环；兜底按原放置顺序输出以交由独立校验器拦截
+			placements, stepCount, _ = assignSeqAndSteps(st.idx.boxes, maxItemsPerStep, 0, r.ToleranceMm)
+		}
 	}
 
 	mustPlaced := 0

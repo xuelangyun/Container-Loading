@@ -212,13 +212,15 @@ func (idx *boxIndex) CheckSupport(x, y, z, l, w int, level model.LevelTag, rules
 			ry1 := maxInt(y, b.y)
 			ry2 := minInt(y+w, b.y+b.w)
 			if rx2 > rx1 && ry2 > ry1 {
-				// E04: TOP 上方不可支撑
-				if b.item.LevelTag == model.LevelTop {
-					return nil, 0, false
-				}
-				// E05: BOTTOM 只能由 BOTTOM 支撑
-				if level == model.LevelBottom && b.item.LevelTag != model.LevelBottom {
-					return nil, 0, false
+				if !rules.RelaxedLayout {
+					// E04: TOP 上方不可支撑
+					if b.item.LevelTag == model.LevelTop {
+						return nil, 0, false
+					}
+					// E05: BOTTOM 只能由 BOTTOM 支撑
+					if level == model.LevelBottom && b.item.LevelTag != model.LevelBottom {
+						return nil, 0, false
+					}
 				}
 				area := int64(rx2-rx1) * int64(ry2-ry1)
 				links = append(links, supLink{idx: sid, area: area})
